@@ -9,7 +9,7 @@ class TestSessionManager(unittest.TestCase):
         with patch.object(session_manager, "r") as mock_r:
             session_manager.save_to_redis("user1", "key1", "value1")
             mock_r.hset.assert_called_once_with("session:user1", "key1", "value1")
-            mock_r.expire.assert_called_once_with("session:user1", 604800)
+            mock_r.expire.assert_not_called()
 
     def test_load_from_redis(self):
         with patch.object(session_manager, "r") as mock_r:

@@ -15,21 +15,20 @@ non-functional. The import is now restored and those three callbacks are wrapped
 `redis.exceptions.ConnectionError` (e.g. Redis unreachable) is caught, logged, and
 surfaced as a message rather than crashing.
 
-**Still broken**: `docker-compose.yml`'s `redis` service wiring (see below) — the app-level
-code works, but you need a real Redis instance reachable at `REDIS_HOST`/`REDIS_PORT` to
-exercise it, and `docker compose up` doesn't currently give you one as committed.
+`docker-compose.yml`'s `redis` service has since been rewired (see below). The app-level
+code needs a Redis instance reachable at `REDIS_HOST`/`REDIS_PORT` to exercise it;
+without one the callbacks log + surface an error.
 Unaffected by the declarative-data-model refactor: Redis round-trips the whole `session`
 dict as one opaque JSON blob, and the `meta_data` shape inside it is unchanged.
 
-## docker-compose.yml is mid-refactor
+## docker-compose.yml — rewired for DigitalOcean (unverified on a live droplet)
 
-- `app` service has no `build:`/`image:` directive (both commented out) — `docker
-  compose up` cannot create the app container as committed.
-- nginx/certbot volume mounts (repo's `nginx/conf.d/app.conf`, cert paths, `.htpasswd`)
-  are all commented out — the checked-in nginx config isn't wired into the compose
-  stack; nginx would run with its stock default config.
-- `nginx/nginx.conf` / `nginx/conf.d/app.conf` also have unfilled template placeholders
-  (`SERVER_NAME`, `BACKEND_NAME`, `BACKEND_PORT`, `.htpasswd` path).
+Rewired on `feature/do-deployment-stopgap`: `app` pulls
+`sjwright90/dash-spatial-app:${APP_TAG:-latest}`, nginx renders
+`nginx/templates/app.conf.template` via envsubst (`SERVER_NAME` from `.env`), Redis has
+AOF + a named volume, and `scripts/init-letsencrypt.sh` bootstraps the first cert. See
+`docs/DEPLOY.md`. Not yet exercised end-to-end on a real droplet — the first run may
+need small fixes. Saved Redis sessions no longer expire (TTL removed).
 
 ## Flask-Caching is scaffolded but not applied
 
