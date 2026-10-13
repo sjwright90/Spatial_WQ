@@ -126,8 +126,8 @@ No CI config in the repo — tests run locally/manually only.
   port 8050; a later `python app/app.py` from the user (or another agent) can bind to a
   *different* port or the user's browser can simply still be pointed at the old
   process, making a already-fixed bug look unfixed. This exact failure mode burned a
-  full debugging cycle once already — see
-  [docs/agent-context/CUSTOM-CATEGORY-COLOR-BUGS-HANDOFF.md](docs/agent-context/CUSTOM-CATEGORY-COLOR-BUGS-HANDOFF.md).
+  full debugging cycle once already (a custom-category color bug that looked unfixed
+  because a stale server was still serving old code).
   Verify changes via `PYTHONPATH=. pytest test/`, direct callback invocation, or reading
   the layout/diff — not by launching the server.
   - If a headless smoke test of the running app is genuinely needed (and the user has
@@ -144,9 +144,10 @@ No CI config in the repo — tests run locally/manually only.
   `__init__.py`); `[tool.setuptools] packages = []` just gives `pip install .` a
   dependency list to resolve. The Dockerfile `COPY`s only `pyproject.toml` first (for
   layer caching) before `pip install .`, then copies the rest of `./app`.
-- `docker-compose.yml` is mid-refactor and will not stand up the `app` service as
-  committed (no `build:`/`image:` directive; nginx/certbot volume mounts commented out).
-  Don't assume `docker compose up` works — see GOTCHAS.
+- `docker-compose.yml` is the DigitalOcean production stack: it pulls
+  `sjwright90/dash-spatial-app:${APP_TAG:-latest}` (no local `build:`) and needs a `.env`
+  (`SERVER_NAME`) plus `.htpasswd`. Not for local dev — see `docs/DEPLOY.md`. The image
+  itself runs standalone (no Redis/nginx required). Saved Redis sessions have no TTL.
 
 ## Conventions
 
@@ -181,9 +182,9 @@ No CI config in the repo — tests run locally/manually only.
   callback for the pattern.
 - Touching Redis save/load/list UI? The app-level wiring is fixed and working (see
   GOTCHAS for history) — `save_to_redis`/`load_from_redis`/`list_keys` are imported and
-  called normally in `app/app.py`. `docker-compose.yml`'s Redis *service* wiring is
-  still separately broken (see GOTCHAS/below) — don't assume `docker compose up` gives
-  you a working Redis to test against.
+  called normally in `app/app.py`. `docker-compose.yml`'s Redis service is wired for
+  production (AOF + volume) but unverified on a live droplet; for local testing, mock
+  Redis (see `test/src/test_session_manager.py`) rather than assuming compose.
 - Touching PCA/PaCMAP performance? Flask-Caching is scaffolded but not wired up (see
   GOTCHAS) — don't assume caching exists.
 - Touching column mapping/validation? Read

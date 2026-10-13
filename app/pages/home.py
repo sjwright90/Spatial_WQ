@@ -184,7 +184,7 @@ open_color_picker_button = html.Button(
 # open, which blocks interacting with the map/plots behind them - a plain
 # color-swatch tweak shouldn't require closing the panel first. backdrop=False
 # + scrollable=True keep the rest of the page fully clickable/scrollable while
-# this is open (see docs/agent-context/CUSTOM-CATEGORY-COLOR-BUGS-HANDOFF.md).
+# this is open.
 color_picker_modal = dbc.Offcanvas(
     [
         dcc.Dropdown(

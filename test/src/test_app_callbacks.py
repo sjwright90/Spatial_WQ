@@ -106,10 +106,9 @@ class TestCustomGroupEntityPickerRespectsDateFilter(unittest.TestCase):
 
 
 class TestMapColorPatchPreservesRelayout(unittest.TestCase):
-    """Regression tests for
-    docs/agent-context/CUSTOM-CATEGORY-COLOR-BUGS-HANDOFF.md Task 1:
-    applying/resetting a color override must recolor the map's markers
-    in-place without resetting the user's pan/zoom (layout.map)."""
+    """Regression tests: applying/resetting a color override must recolor
+    the map's markers in-place without resetting the user's pan/zoom
+    (layout.map)."""
 
     def setUp(self):
         self.app_module = _import_app_entrypoint()

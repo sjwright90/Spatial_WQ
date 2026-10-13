@@ -774,8 +774,7 @@ def update_map(
     this callback directly so the map recolored instantly on Apply/Reset,
     but every color change then rebuilt the whole figure on a trigger other
     than "map-group-dropdown", which skipped the relayoutData-reapply
-    branch below and reset the view (see
-    docs/agent-context/CUSTOM-CATEGORY-COLOR-BUGS-HANDOFF.md). Instant
+    branch below and reset the view. Instant
     recoloring is handled by `patch_map_colors` below via an in-place
     `dash.Patch()` that never touches `layout.map`. But `update_map` can
     still be triggered by something other than a deliberate color change
@@ -849,8 +848,7 @@ def patch_map_colors(
     applied/reset, instead of rebuilding the figure via `update_map` - a
     `dash.Patch()` only ever touches the `data` (trace) keys it's given, so
     `layout.map` (center/zoom/bearing/pitch) is left completely untouched
-    and the user's current pan/zoom survives. See
-    docs/agent-context/CUSTOM-CATEGORY-COLOR-BUGS-HANDOFF.md Task 1.
+    and the user's current pan/zoom survives.
     """
     if not map_group or meta_data is None or not current_fig:
         raise PreventUpdate
