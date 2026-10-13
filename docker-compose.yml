@@ -1,33 +1,43 @@
+# Production stack: nginx (TLS + basic auth) -> gunicorn/Dash app -> Redis.
+# Image is built + pushed separately (see docs/DEPLOY.md); this file only pulls it.
+# Copy .env.example to .env and set SERVER_NAME / APP_TAG before `docker compose up`.
 services:
   app:
-    # image: dockeruser/app-image:latest  # Use a published image (if available)
-    # build: .  # Build from Dockerfile in current directory (uncomment if building locally)
+    image: sjwright90/dash-spatial-app:${APP_TAG:-latest}
+    pull_policy: always
     container_name: dash_gunicorn
-    restart: always
-    networks:
-      - webnet
-    depends_on:
-      - redis
-  redis:
-    image: redis:latest
-    container_name: redis_cache
     restart: always
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
     networks:
       - webnet
+    depends_on:
+      - redis
+  redis:
+    image: redis:7-alpine
+    container_name: redis_cache
+    restart: always
+    # AOF persistence: saved sessions never expire and must survive restarts.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    networks:
+      - webnet
   nginx:
-    image: nginx:latest
+    image: nginx:1.27-alpine
     restart: unless-stopped
     container_name: nginx_proxy
+    environment:
+      - SERVER_NAME=${SERVER_NAME}
     volumes:
-      # Mount custom NGINX config (e.g., for reverse proxy and SSL)
-      # - ./nginx/nginx.conf:/etc/nginx/nginx.conf
-      # - ./nginx/conf.d:/etc/nginx/conf.d  # Optional: include for site configs
-      # - ./certbot/conf:/etc/letsencrypt  # Certbot-generated certs
-      # - ./certbot/www:/var/www/certbot   # Webroot for ACME challenges
-      # - ./.htpasswd:/etc/nginx/.htpasswd  # Optional: for basic auth
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      # *.template files are envsubst'd into /etc/nginx/conf.d/ at container start
+      # (official nginx image behaviour) - only ${SERVER_NAME} is substituted.
+      - ./nginx/templates:/etc/nginx/templates:ro
+      - ./certbot/conf:/etc/letsencrypt
+      - ./certbot/www:/var/www/certbot
+      - ./.htpasswd:/etc/nginx/.htpasswd:ro
     ports:
       - "80:80"
       - "443:443"
@@ -35,15 +45,16 @@ services:
       - app
     networks:
       - webnet
-    command: "/bin/sh -c 'while :; do sleep 6h & wait $${!}; nginx -s reload; done & nginx -g \"daemon off;\"'"
+    # Reload every 6h to pick up renewed certs. Goes through docker-entrypoint.sh
+    # explicitly: the image only renders /etc/nginx/templates when $1 is `nginx`.
+    command: "/bin/sh -c 'while :; do sleep 6h & wait $${!}; nginx -s reload; done & exec /docker-entrypoint.sh nginx -g \"daemon off;\"'"
   certbot:
     image: certbot/certbot
     container_name: certbot
     restart: unless-stopped
     volumes:
-    # Mount certbot config and webroot (must match NGINX volumes)
-    # - ./certbot/conf:/etc/letsencrypt
-    # - ./certbot/www:/var/www/certbot
+      - ./certbot/conf:/etc/letsencrypt
+      - ./certbot/www:/var/www/certbot
     depends_on:
       - nginx
     networks:
@@ -52,3 +63,5 @@ services:
 networks:
   webnet:
     driver: bridge
+volumes:
+  redis-data:

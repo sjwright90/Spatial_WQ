@@ -22,4 +22,9 @@ COPY ./app /app
 
 # Expose the port
 EXPOSE 8080
-CMD ["gunicorn", "--workers=3", "-b", "0.0.0.0:8080", "app:server"]
+
+# Long timeout: PCA/PaCMAP/KMeans on large uploads can exceed gunicorn's 30s
+# default. No Redis/nginx assumptions here - the image runs standalone.
+# Runtime override: pass a different command, e.g. `docker run <img> gunicorn
+# --workers=4 -b 0.0.0.0:8080 app:server`.
+CMD ["gunicorn", "--workers=2", "--timeout=120", "-b", "0.0.0.0:8080", "app:server"]
