@@ -40,6 +40,11 @@ if [ ! -f "$DATA/ssl-dhparams.pem" ]; then
   openssl dhparam -out "$DATA/ssl-dhparams.pem" 2048
 fi
 
+if [ -f "$LIVE/fullchain.pem" ] && [ -f "$DATA/renewal/$SERVER_NAME.conf" ]; then
+  echo "Real cert already present for $SERVER_NAME; nothing to do."
+  exit 0
+fi
+
 echo "### Creating temporary self-signed cert for $SERVER_NAME"
 mkdir -p "$LIVE"
 openssl req -x509 -nodes -newkey rsa:2048 -days 1 \
@@ -49,10 +54,17 @@ echo "### Starting app + nginx"
 docker compose up -d app redis nginx
 
 echo "### Replacing temporary cert with a real one"
-rm -rf "$LIVE" "$DATA/archive/$SERVER_NAME" "$DATA/renewal/$SERVER_NAME.conf"
-docker compose run --rm --entrypoint certbot certbot certonly --webroot \
-  -w /var/www/certbot $STAGING_ARG $EMAIL_ARG -d "$SERVER_NAME" \
-  --rsa-key-size 4096 --agree-tos --non-interactive
+mv "$LIVE" "$LIVE.placeholder"
+rm -rf "$DATA/archive/$SERVER_NAME" "$DATA/renewal/$SERVER_NAME.conf"
+if ! docker compose run --rm --entrypoint certbot certbot certonly --webroot \
+    -w /var/www/certbot $STAGING_ARG $EMAIL_ARG -d "$SERVER_NAME" \
+    --rsa-key-size 4096 --agree-tos --non-interactive; then
+  echo "### certbot failed - restoring placeholder cert so nginx stays up"
+  rm -rf "$LIVE" "$DATA/archive/$SERVER_NAME" "$DATA/renewal/$SERVER_NAME.conf"
+  mv "$LIVE.placeholder" "$LIVE"
+  exit 1
+fi
+rm -rf "$LIVE.placeholder"
 
 echo "### Reloading nginx"
 docker compose exec nginx nginx -s reload

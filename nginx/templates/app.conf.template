@@ -62,8 +62,9 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_cache_bypass $http_upgrade;
 
-        # PCA/PaCMAP/KMeans callbacks can run long (gunicorn --timeout=120)
-        proxy_read_timeout 120s;
-        proxy_send_timeout 120s;
+        # PCA/PaCMAP/KMeans callbacks can run long (gunicorn --timeout=360).
+        # Keep slightly above gunicorn's so it times out (and logs) first.
+        proxy_read_timeout 370s;
+        proxy_send_timeout 370s;
     }
 }
