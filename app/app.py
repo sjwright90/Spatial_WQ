@@ -241,6 +241,7 @@ def _validation_issues_to_list_items(issues: List[ValidationIssue]) -> List[html
     Output("mapping-modal", "is_open", allow_duplicate=True),
     Output("mapping-issues-container", "children", allow_duplicate=True),
     Output("mapping-issues-container", "is_open", allow_duplicate=True),
+    Output("custom-color-overrides", "data", allow_duplicate=True),
     Input("confirm-mapping-button", "n_clicks"),
     State("raw-upload-store", "data"),
     State({"type": "role-mapping", "role": ALL}, "value"),
@@ -250,7 +251,7 @@ def _validation_issues_to_list_items(issues: List[ValidationIssue]) -> List[html
     State("sid", "data"),
     prevent_initial_call=True,
 )
-@log_and_prevent_update("app.callbacks.mapping", fallback=(dash.no_update,) * 7)
+@log_and_prevent_update("app.callbacks.mapping", fallback=(dash.no_update,) * 8)
 def confirm_mapping(
     n_clicks: Optional[int],
     raw_upload_data: Optional[str],
@@ -277,6 +278,7 @@ def confirm_mapping(
             True,
             [html.Li("❌ The staged upload expired - please upload the file again.")],
             True,
+            dash.no_update,
         )
     role_value_map = {id_["role"]: value for id_, value in zip(role_ids, role_values)}
     group_colors = {
@@ -308,6 +310,7 @@ def confirm_mapping(
             True,  # keep the modal open so the user can fix the mapping
             issue_items,
             True,
+            dash.no_update,
         )
 
     session_doc = data_preprocessor.get_session_doc()
@@ -349,6 +352,7 @@ def confirm_mapping(
         keep_modal_open,
         issue_items,  # warnings, if any, stay visible after closing
         bool(issue_items),
+        None,  # new dataset: drop the previous upload's color overrides (matches session doc's {})
     )
 
 
@@ -382,6 +386,7 @@ def _valid_snapshot_ids(session_id: str, key: str) -> bool:
     Output("session", "data", allow_duplicate=True),
     Output("meta-data", "data", allow_duplicate=True),
     Output("working-data", "data", allow_duplicate=True),
+    Output("custom-color-overrides", "data", allow_duplicate=True),
     Input("redis-import-button", "n_clicks"),
     State("user-session-id", "value"),
     State("user-redis-key-dropdown", "value"),
@@ -391,17 +396,18 @@ def _valid_snapshot_ids(session_id: str, key: str) -> bool:
 @log_and_surface_error(
     "app.callbacks.redis",
     error_output_index=0,
-    fallback=(False, dash.no_update, dash.no_update, dash.no_update),
+    fallback=(False, dash.no_update, dash.no_update, dash.no_update, dash.no_update),
 )
 def load_session_data(
     n_clicks: Optional[int],
     session_id: Optional[str],
     key: Optional[str],
     sid: Optional[str],
-) -> Tuple[str, bool, Any, Any, Any]:
-    """Copy a saved session (df + meta) into this page's server-side state.
-    PCA/PaCMAP results are not saved - click Apply to recompute them."""
-    no_change = (dash.no_update, dash.no_update, dash.no_update)
+) -> Tuple[str, bool, Any, Any, Any, Any]:
+    """Copy a saved session (df + meta) into this page's server-side state and
+    restore its saved color overrides. PCA/PaCMAP results are not saved - click
+    Apply to recompute them."""
+    no_change = (dash.no_update,) * 4
     if session_id is None or key is None or sid is None:
         return ("No session ID or key provided.", False, *no_change)
     logger.info("Loading session - User: %s, Session: %s", session_id, key)
@@ -411,12 +417,14 @@ def load_session_data(
         return (f"No session data found for user '{session_id}' with key '{key}'.", False, *no_change)
     logger.info("Session loaded successfully: %s", key)
     session_token, meta_token = _tokens(sid)
+    overrides = _store().get_session(sid).get("custom_color_overrides") or {}
     return (
         f"Session '{key}' loaded for user '{session_id}'. Click Apply to rebuild the plots.",
         False,
         session_token,
         meta_token,
         None,
+        dump_store(overrides),
     )
 
 
@@ -483,11 +491,12 @@ def download_session_as_json(n_clicks: Optional[int], session: Optional[dict]) -
     Output("meta-data", "data", allow_duplicate=True),
     Output("working-data", "data", allow_duplicate=True),
     Output("global-alert-container", "children", allow_duplicate=True),
+    Output("custom-color-overrides", "data", allow_duplicate=True),
     Input("upload-session-bundle", "contents"),
     State("sid", "data"),
     prevent_initial_call=True,
 )
-@log_and_prevent_update("app.callbacks.redis", fallback=(dash.no_update,) * 4)
+@log_and_prevent_update("app.callbacks.redis", fallback=(dash.no_update,) * 5)
 def upload_session_bundle(contents: Optional[str], sid: Optional[str]) -> tuple:
     """Unpack a downloaded session .zip into this page's server-side state.
     PCA/PaCMAP results aren't in the bundle - click Apply to recompute them."""
@@ -501,15 +510,16 @@ def upload_session_bundle(contents: Optional[str], sid: Optional[str]) -> tuple:
         alert = dbc.Alert(
             f"❌ Could not load session bundle: {e}", color="danger", dismissable=True
         )
-        return dash.no_update, dash.no_update, dash.no_update, alert
+        return dash.no_update, dash.no_update, dash.no_update, alert, dash.no_update
     session_token, meta_token = _tokens(sid)
+    overrides = _store().get_session(sid).get("custom_color_overrides") or {}
     alert = dbc.Alert(
         "✅ Session loaded. Click Apply to rebuild the plots.",
         color="success",
         dismissable=True,
         duration=10000,
     )
-    return session_token, meta_token, None, alert
+    return session_token, meta_token, None, alert, dump_store(overrides)
 
 
 # CLEAR SAVE OUTPUT

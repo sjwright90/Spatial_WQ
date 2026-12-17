@@ -28,7 +28,8 @@ Rewired on `feature/do-deployment-stopgap`: `app` pulls
 `nginx/templates/app.conf.template` via envsubst (`SERVER_NAME` from `.env`), Redis has
 AOF + a named volume, and `scripts/init-letsencrypt.sh` bootstraps the first cert. See
 `docs/DEPLOY.md`. Not yet exercised end-to-end on a real droplet — the first run may
-need small fixes. Saved Redis sessions no longer expire (TTL removed).
+need small fixes. Saved Redis sessions now expire after 1 week and working state after
+24h sliding (server-side state migration, see CLAUDE.md "State model"); Redis is required.
 
 ## Flask-Caching is scaffolded but not applied
 

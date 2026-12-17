@@ -12,9 +12,10 @@ docker push sjwright90/dash-spatial-app:<version>
 docker push sjwright90/dash-spatial-app:latest
 ```
 
-The image runs standalone (no Redis/nginx needed): 
-`docker run --rm -p 8080:8080 sjwright90/dash-spatial-app:latest`. Save/Load Session
-shows an error message without a Redis, everything else works.
+The app **requires Redis** (all session state is server-side; set `REDIS_HOST`/`REDIS_PORT`).
+nginx is optional. For a local smoke test run
+`docker compose -f docker-compose.smoke.yml -p wq-smoke up --build` (http://localhost:8081).
+The first deploy of this version needs an image rebuild (adds `pyarrow`, `redis>=4`).
 
 ## 2. First-time droplet setup
 
@@ -44,11 +45,13 @@ docker compose pull app && docker compose up -d app
 
 ## 4. Data
 
-- Redis stores saved sessions as hash `session:{session_id}` → field → JSON string.
-  **No TTL**; entries persist until `delete_session` is called. AOF persistence in the
-  `redis-data` named volume survives container/droplet restarts.
-- Port to a new version: `redis-cli --scan --pattern 'session:*'` / `HGETALL`, or copy
-  the volume. Keep the key layout stable across versions.
+- Working state: `wq:{sid}:raw|df|meta|dr:*` in Redis **db 1** (24h sliding TTL, parquet/JSON).
+- Saved sessions: `session:{user}:{name}:df|meta` in **db 0**, **1-week TTL**. Old
+  `session:{user}` hash saves from earlier versions are not readable.
+- Redis runs with AOF (`redis-data` volume), `--maxmemory 1gb` and `volatile-lru`
+  (only keys with a TTL are evicted). AOF is instance-wide, so `wq:*` is logged too.
+  Size `maxmemory` to the droplet; evicted/expired state shows "session expired".
+- For durable archives use the app's "Download session (.zip)" (df.parquet + meta.json).
 - Redis is not published on a host port; reachable only on the compose network.
 
 ## Notes

@@ -80,7 +80,8 @@ class TestServerSideFlow(unittest.TestCase):
 
     # -- tests -------------------------------------------------------------
     def test_upload_confirm_apply_plot_round_trip(self):
-        meta_t, session_t, working_t, alert, modal_open, _, _ = self._upload_and_confirm()
+        meta_t, session_t, working_t, alert, modal_open, _, _, overrides = self._upload_and_confirm()
+        self.assertIsNone(overrides)  # new upload clears stale client-side color overrides
         for token in (meta_t, session_t):
             self.assertEqual(token["sid"], self.sid)
             self.assertLess(len(json.dumps(token)), TOKEN_MAX_BYTES)
@@ -136,18 +137,26 @@ class TestServerSideFlow(unittest.TestCase):
         _, session_t, _ = self._apply(meta_t, session_t)
         msg, _ = self.app.save_session_data_to_redis(1, session_t, "alice", "run1", self.sid)
         self.assertIn("Expires in 1 week", msg)
+        self.app.apply_color_overrides(
+            1, "Grp", ["#123456"], [{"type": "color-swatch-input", "value": "A"}], session_t, None
+        )
+        self.app.save_session_data_to_redis(1, session_t, "alice", "run1", self.sid)
 
         other = "sid-other"
         out = self.app.load_session_data(1, "alice", "run1", other)
-        _, _, new_session_t, new_meta_t, working_t = out
+        _, _, new_session_t, new_meta_t, working_t, overrides = out
         self.assertEqual(new_session_t["sid"], other)
         self.assertIsNone(working_t)  # working data is recomputed on Apply
+        self.assertEqual(json.loads(overrides), {"Grp": {"A": "#123456"}})
         dropdowns = self.app.update_dropdowns(new_session_t)
         self.assertEqual(dropdowns[10], 5)
         self.assertEqual(dropdowns[7], ["Zn", "Cu", "Pb"])
 
     def test_zip_download_then_upload_into_new_page(self):
         meta_t, session_t, *_ = self._upload_and_confirm()
+        self.app.apply_color_overrides(
+            1, "Grp", ["#123456"], [{"type": "color-swatch-input", "value": "A"}], session_t, None
+        )
         sent = self.app.download_session_as_json(1, session_t)
         self.assertTrue(sent["filename"].endswith(".zip"))
         b64 = sent["content"]
@@ -155,7 +164,8 @@ class TestServerSideFlow(unittest.TestCase):
 
         other = "sid-other"
         out = self.app.upload_session_bundle("data:application/zip;base64," + b64, other)
-        new_session_t, new_meta_t, working_t, alert = out
+        new_session_t, new_meta_t, working_t, alert, overrides = out
+        self.assertEqual(json.loads(overrides), {"Grp": {"A": "#123456"}})
         self.assertEqual(new_session_t["sid"], other)
         self.assertEqual(len(self.store.get_df_master(other)), 30)
 
@@ -165,6 +175,7 @@ class TestServerSideFlow(unittest.TestCase):
         )
         self.assertIs(out[0], dash.no_update)
         self.assertIsNotNone(out[3])
+        self.assertIs(out[4], dash.no_update)
         self.assertFalse(self.store.exists("sid-x", "df"))
 
     def test_expired_state_surfaces_alert_on_apply_and_plot(self):
