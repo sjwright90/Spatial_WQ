@@ -24,7 +24,8 @@ COPY ./app /app
 EXPOSE 8080
 
 # Long timeout: PCA/PaCMAP/KMeans on large uploads can exceed gunicorn's 30s
-# default. No Redis/nginx assumptions here - the image runs standalone.
+# default. Needs a reachable Redis (REDIS_HOST/REDIS_PORT, default host `redis`) -
+# all session state is server-side; nginx is optional.
 # Runtime override: pass a different command, e.g. `docker run <img> gunicorn
 # --workers=4 -b 0.0.0.0:8080 app:server`.
 CMD ["gunicorn", "--workers=4", "--timeout=360", "-b", "0.0.0.0:8080", "app:server"]

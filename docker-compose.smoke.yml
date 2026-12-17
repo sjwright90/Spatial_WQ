@@ -1,0 +1,21 @@
+# Local smoke test: builds the app from this checkout and runs it against Redis
+# with the same flags as production. No nginx/TLS. Not for deployment.
+#   docker compose -f docker-compose.smoke.yml -p wq-smoke up --build
+#   -> http://localhost:8081      (tear down: ... down -v)
+services:
+  app:
+    build: .
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    ports:
+      - "8081:8080"
+    depends_on:
+      - redis
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "1gb", "--maxmemory-policy", "volatile-lru"]
+    volumes:
+      - redis-smoke-data:/data
+volumes:
+  redis-smoke-data:

@@ -18,8 +18,11 @@ services:
     image: redis:7-alpine
     container_name: redis_cache
     restart: always
-    # AOF persistence: saved sessions never expire and must survive restarts.
-    command: ["redis-server", "--appendonly", "yes"]
+    # AOF persistence: saved sessions (session:*, 1-week TTL) must survive restarts.
+    # Working state (wq:*, db 1) shares this instance, so it is AOF-logged too.
+    # maxmemory + volatile-lru: only keys with a TTL are evictable (every wq:* and
+    # saved-session key has one); size maxmemory to the droplet, ~(datasets x users).
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "1gb", "--maxmemory-policy", "volatile-lru"]
     volumes:
       - redis-data:/data
     networks:

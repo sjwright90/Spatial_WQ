@@ -1,3 +1,5 @@
+import uuid
+
 from dash import html, dcc
 import dash_bootstrap_components as dbc
 from .www.style.style import *
@@ -154,9 +156,15 @@ download_button = html.Div(
     children=[
         dcc.Download(id="download-session-json"),
         html.Button(
-            "Download JSON",
+            "Download session (.zip)",
             id="download-session-button",
             style=BUTTON_STYLE,
+        ),
+        dcc.Upload(
+            id="upload-session-bundle",
+            children=html.Button("Load session (.zip)"),
+            multiple=False,
+            accept=".zip",
         ),
         dcc.Download(id="download-color-mapping-csv"),
         html.Button(
@@ -600,20 +608,21 @@ main_content = html.Div(
 
 
 def create_page_map():
+    """Page layout. Evaluated per page load (app.layout is the function itself),
+    so `sid` is unique per browser tab and keys that tab's server-side state."""
     layout = html.Div(
         children=[
-            dcc.Store(
-                id="meta-data", storage_type="memory"
-            ),  # needed still to not unpack entire session data each time
+            dcc.Store(id="sid", data=uuid.uuid4().hex),
+            # session / meta-data / working-data hold only `{sid, ver}` tokens;
+            # the data itself lives in Redis (src/state_store.py).
+            dcc.Store(id="meta-data", storage_type="memory"),
             dcc.Store(id="session", storage_type="memory"),
-            dcc.Store(
-                id="working-data"
-            ),  # TODO: consider using 'session' storage for plotting data to reduce parsing/unparsing JSON each time plot is updated
+            dcc.Store(id="working-data"),
             dcc.Store(id="side_click"),
             dcc.Store(id="map-relayout-store"),
             dcc.Store(
                 id="raw-upload-store"
-            ),  # {content_string, columns} for the pending upload, staged until mapping is confirmed
+            ),  # {columns} for the pending upload; the CSV itself is staged in Redis
             dcc.Store(
                 id="custom-color-overrides", storage_type="memory"
             ),  # mirrors session["custom_color_overrides"], cheap Input for update_map/plot_data

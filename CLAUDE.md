@@ -83,9 +83,30 @@ One flat Flask+Dash app, no blueprints/router:
 - `app/src/store_utils.py` — `load_store`/`dump_store`, thin json.loads/dumps wrappers
   for dcc.Store string payloads.
 
-**State model**: no server-side session — all cross-callback state round-trips through
-`dcc.Store` as JSON strings via `pandas_to_json`/`json_to_pandas`. Every callback that
-touches data does a full `json.loads`/`json.dumps` on the session blob.
+**State model**: server-side, in Redis (`app/src/state_store.py`, `StateStore`).
+`dcc.Store`s `session` / `meta-data` / `working-data` hold only `{sid, ver}`
+tokens (kept as Inputs so the callback fan-out is unchanged; `ver` changes on every
+write so dependents re-fire). `sid` is a uuid4 in the `sid` store, generated per page
+load because `app.layout = create_page_map` is a callable. Data lives under
+`wq:{sid}:raw|df|meta|dr:*` in Redis **db 1** (binary client, 24h sliding TTL; `raw`
+15 min): `df` = df_master parquet (needs `pyarrow`), `meta` = session doc JSON
+(`meta_data`, `plotting_data`, `custom_color_overrides`, ...), `dr:*` = PCA/PaCMAP
+frames. A missing key (expired/evicted) surfaces a "session expired, re-upload" alert.
+**Redis is now required** (no in-process fallback - 4 gunicorn workers). Saved
+sessions are Redis `COPY`s of `df` + `meta` to `session:{user}:{name}:df|meta` (db 0,
+1-week TTL - this is what "Expires in 1 week" means); loading copies back and the user
+re-clicks Apply. PCA/PaCMAP results are never saved (recomputed; seeds are fixed at 42,
+so same Docker image -> same plots). "Download session" is a `.zip` of `df.parquet` +
+`meta.json`; "Load session (.zip)" unpacks one. Old `session:{user}` hash saves are not
+readable. `custom-color-overrides`, `custom-group-draft`, `map-relayout-store`,
+`side_click`, `date-filter-bounds-store` are still plain client stores. Callbacks look up the
+store via `_store()` (swappable in tests); `update_map`/`patch_map_colors` also still
+accept a legacy inline JSON `meta-data` string via `_resolve_meta`. Legacy JSON
+helpers (`pandas_to_json`/`json_to_pandas`, `SessionManager.add_custom_group`/
+`package_plotting_data`, `DataPlotter` with JSON strings) remain for tests; the app
+uses the DataFrame paths (`add_custom_group_frame`, `get_session_doc`, `DataPlotter`
+with frames). `docker-compose.yml` sets `maxmemory` + `volatile-lru`; AOF is
+instance-wide, so `wq:*` is AOF-logged too.
 
 **Explicit column mapping (not an implicit naming convention)**: uploaded CSVs can use
 any column names. The user maps columns to roles (`ColumnRole` in `data_model.py`) via
@@ -147,7 +168,7 @@ No CI config in the repo — tests run locally/manually only.
 - `docker-compose.yml` is the DigitalOcean production stack: it pulls
   `sjwright90/dash-spatial-app:${APP_TAG:-latest}` (no local `build:`) and needs a `.env`
   (`SERVER_NAME`) plus `.htpasswd`. Not for local dev — see `docs/DEPLOY.md`. The image
-  itself runs standalone (no Redis/nginx required). Saved Redis sessions have no TTL.
+  itself needs Redis (see State model); nginx is optional. Saved Redis sessions expire after 1 week.
 
 ## Conventions
 
@@ -180,9 +201,10 @@ No CI config in the repo — tests run locally/manually only.
   wrap with `log_and_prevent_update`/`log_and_surface_error`
   (`app/src/error_handling.py`) rather than a bespoke try/except; see an existing
   callback for the pattern.
-- Touching Redis save/load/list UI? The app-level wiring is fixed and working (see
-  GOTCHAS for history) — `save_to_redis`/`load_from_redis`/`list_keys` are imported and
-  called normally in `app/app.py`. `docker-compose.yml`'s Redis service is wired for
+- Touching Redis save/load/list UI? Callbacks now go through `StateStore`
+  (`save_snapshot`/`load_snapshot`/`list_snapshots`, see State model); the old
+  `session_manager.save_to_redis`/`load_from_redis`/`list_keys` hash helpers are
+  still imported by `app/app.py` but unused by callbacks. `docker-compose.yml`'s Redis service is wired for
   production (AOF + volume) but unverified on a live droplet; for local testing, mock
   Redis (see `test/src/test_session_manager.py`) rather than assuming compose.
 - Touching PCA/PaCMAP performance? Flask-Caching is scaffolded but not wired up (see

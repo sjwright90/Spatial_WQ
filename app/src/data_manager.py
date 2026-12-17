@@ -150,10 +150,16 @@ class DataPreprocessor:
         """Package this preprocessor's state into the JSON-serializable dict
         shape every dcc.Store/Redis session blob uses."""
         date_col = _require(self.cols_key_meta, "date", "cols_key_meta")
+        session = self.get_session_doc()
+        return {"df_master": pandas_to_json(self.df_master, date_col), **session}
+
+    def get_session_doc(self) -> Dict[str, Any]:
+        """Everything in `get_session_dict()` except `df_master` - the part
+        that's stored server-side as JSON (df_master goes to the store as
+        parquet, see state_store.StateStore)."""
         plotting_groups = _require(self.cols_key_meta, "plotting_groups", "cols_key_meta")
         numeric_all = _require(self.cols_key_plot, "numeric_all", "cols_key_plot")
         return {
-            "df_master": pandas_to_json(self.df_master, date_col),
             "meta_data": {
                 "cols_key_plot": self.cols_key_plot,
                 "cols_key_meta": self.cols_key_meta,
@@ -220,14 +226,19 @@ class DataPlotter:
         traceback) on any failure, rather than masking it behind a generic
         ValueError."""
         try:
-            self.working_data = json.loads(working_data)
-            self.meta_data = json.loads(meta_data)
+            # Legacy: JSON strings. Server-side state: already-loaded dicts, with
+            # working_data's frames as DataFrames (state_store.get_working).
+            self.working_data = (
+                json.loads(working_data) if isinstance(working_data, str) else working_data
+            )
+            self.meta_data = json.loads(meta_data) if isinstance(meta_data, str) else meta_data
             self.cols_key_plot = _require(self.meta_data, "cols_key_plot", "meta_data")
             self.cols_key_meta = _require(self.meta_data, "cols_key_meta", "meta_data")
             self.dict_marker_map = _require(self.meta_data, "dict_marker_map", "meta_data")
             self.load_dataframes(selected_loc_ids)
             self.df_between_dates(date_range)
-            self.ldg_df = pd.read_json(io.StringIO(self.working_data["ldg_df"]))
+            ldg = self.working_data["ldg_df"]
+            self.ldg_df = pd.read_json(io.StringIO(ldg)) if isinstance(ldg, str) else ldg
             self.expl_var = self.working_data["expl_var"]
             self.plot_groups = plot_groups
         except Exception:
@@ -238,8 +249,12 @@ class DataPlotter:
         """Build df_plot_pca/df_plot_pmap, optionally subset to the map's
         current selection (selected_loc_ids, a Plotly selectedData dict)."""
         date_col = _require(self.cols_key_meta, "date", "cols_key_meta")
-        self.df_plot_pca = json_to_pandas(self.working_data, "df_plot_pca", date_col)
-        self.df_plot_pmap = json_to_pandas(self.working_data, "df_plot_pmap", date_col)
+        if isinstance(self.working_data["df_plot_pca"], pd.DataFrame):
+            self.df_plot_pca = self.working_data["df_plot_pca"].copy()
+            self.df_plot_pmap = self.working_data["df_plot_pmap"].copy()
+        else:
+            self.df_plot_pca = json_to_pandas(self.working_data, "df_plot_pca", date_col)
+            self.df_plot_pmap = json_to_pandas(self.working_data, "df_plot_pmap", date_col)
         if selected_loc_ids is not None:
             self.selected_loc_ids = [point["customdata"][0] for point in selected_loc_ids["points"]]
             self.df_plot_pca = self._subset_df_locIds(self.df_plot_pca)
@@ -400,6 +415,27 @@ class SessionManager:
             On an empty/collision name, or if `assignments` references an
             unknown entity_id (propagated from `assign_custom_group_column`).
         """
+        date_col = _require(
+            _require(session, "meta_data", "session"), "cols_key_meta", "meta_data"
+        ).get("date")
+        df_master = json_to_pandas(session, "df_master", date_col)
+        session, df_master = SessionManager.add_custom_group_frame(
+            session, df_master, new_col_name, assignments
+        )
+        session["df_master"] = pandas_to_json(df_master, date_col)
+        return session
+
+    @staticmethod
+    def add_custom_group_frame(
+        session: Dict[str, Any],
+        df_master: pd.DataFrame,
+        new_col_name: str,
+        assignments: Dict[str, List[str]],
+    ) -> Tuple[Dict[str, Any], pd.DataFrame]:
+        """`add_custom_group` for server-side state: takes/returns `df_master`
+        as a DataFrame instead of reading/writing `session["df_master"]` JSON.
+        `session` (no df_master key needed) is mutated in place and returned
+        alongside the new frame. Same validation and errors."""
         meta_data = _require(session, "meta_data", "session")
         cols_key_meta = _require(meta_data, "cols_key_meta", "meta_data")
         cols_key_plot = _require(meta_data, "cols_key_plot", "meta_data")
@@ -416,10 +452,8 @@ class SessionManager:
         if new_col_name in existing_names:
             raise ValueError(f"'{new_col_name}' is already in use - choose a different name.")
 
-        date_col = cols_key_meta.get("date")
         entity_id_col = _require(cols_key_meta, "entity_id", "cols_key_meta")
 
-        df_master = json_to_pandas(session, "df_master", date_col)
         df_master = assign_custom_group_column(df_master, entity_id_col, new_col_name, assignments)
 
         plotting_groups = list(cols_key_meta["plotting_groups"]) + [new_col_name]
@@ -455,7 +489,6 @@ class SessionManager:
                 options.append(new_col_name)
             plotting_data[key] = options
 
-        session["df_master"] = pandas_to_json(df_master, date_col)
         session["meta_data"] = meta_data
         session["plotting_data"] = plotting_data
         logger.info(
@@ -464,7 +497,7 @@ class SessionManager:
             len(assignments),
             "y" if len(assignments) == 1 else "ies",
         )
-        return session
+        return session, df_master
 
     @staticmethod
     def package_plotting_data(
