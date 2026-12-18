@@ -12,6 +12,7 @@ from unittest.mock import patch
 import dash
 import numpy as np
 import pacmap
+from dash.exceptions import PreventUpdate
 
 from app.src.provenance import dataset_hash
 from test.src.test_app_callbacks import _import_app_entrypoint, _fake_callback_context
@@ -101,9 +102,9 @@ class TestServerSideFlow(unittest.TestCase):
         self.assertEqual(doc["plotting_data"]["pmap_neighbors"], 5)
         self.assertEqual(doc["plotting_data"]["feature_selection_dropdown_value"], ["Zn", "Cu", "Pb"])
 
-        fig_pca, fig_pmap, _ = self.app.plot_data(
-            working_t, None, "Grp", "Grp", [2020, 2020], None, "PC1", "PC2", meta_t, 5
-        )
+        plot_inputs = (working_t, None, "Grp", "Grp", [2020, 2020], None)
+        fig_pca, _ = self.app.plot_pca_biplot(*plot_inputs, "PC1", "PC2", meta_t)
+        fig_pmap, _ = self.app.plot_pmap_biplot(*plot_inputs, meta_t, 5)
         self.assertTrue(fig_pca.data)
         self.assertTrue(fig_pmap.data)
 
@@ -269,6 +270,17 @@ class TestServerSideFlow(unittest.TestCase):
             self._apply_with(session_t, locs=9)  # rows
             self._apply_with(session_t, features=("Zn", "Cu"))  # values
             self.assertEqual(fit.call_count, 4)
+
+    def test_axis_change_keeps_only_a_pacmap_selection(self):
+        def track(trigger, current):
+            with _fake_callback_context(trigger):
+                return self.app.track_plot_selection(*[None] * 10, current)
+
+        pmap = {"plot": "pmap-plot", "entity_ids": ["a"]}
+        with self.assertRaises(PreventUpdate):
+            track("pca-x-component.value", pmap)
+        self.assertIsNone(track("pca-x-component.value", {**pmap, "plot": "pca-plot"}))
+        self.assertIsNone(track("working-data.data", pmap))
 
     def test_color_override_apply_updates_server_session(self):
         meta_t, session_t, *_ = self._upload_and_confirm()
@@ -539,10 +551,12 @@ class TestServerSideFlow(unittest.TestCase):
         self.assertIsNone(working)
         self.assertIn("expired", alert.children)
 
-        figs = self.app.plot_data(
-            {"sid": self.sid, "ver": "x"}, None, "Grp", "Grp", [2020, 2020], None, "PC1", "PC2", meta_t, 5
-        )
-        self.assertIn("expired", figs[2].children)
+        plot_inputs = ({"sid": self.sid, "ver": "x"}, None, "Grp", "Grp", [2020, 2020], None)
+        for figs in (
+            self.app.plot_pca_biplot(*plot_inputs, "PC1", "PC2", meta_t),
+            self.app.plot_pmap_biplot(*plot_inputs, meta_t, 5),
+        ):
+            self.assertIn("expired", figs[1].children)
 
     def test_confirm_with_expired_raw_upload_keeps_modal_open_with_message(self):
         b64 = base64.b64encode(_csv().encode()).decode()

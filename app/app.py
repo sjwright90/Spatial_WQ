@@ -1305,7 +1305,7 @@ def open_blank_custom_group_modal(
 
 # CUSTOM GROUP: remember only the latest biplot lasso. Dash keeps a graph's
 # selectedData across redraws and selections on other graphs, so it can't be read
-# directly. Every non-selection Input here mirrors a plot_data redraw trigger.
+# directly. Every non-selection Input here mirrors a biplot redraw trigger.
 @app.callback(
     Output("plot-selection-store", "data"),
     Input("pca-plot", "selectedData"),
@@ -1336,9 +1336,13 @@ def track_plot_selection(
     current: Optional[dict],
 ) -> Optional[dict]:
     """Store `{plot, entity_ids}` for the biplot just lassoed; `None` once
-    anything redraws the biplots (the selection box is no longer visible)."""
+    that biplot is redrawn (the selection box is no longer visible)."""
     plot_id = ctx.triggered_id
     if plot_id not in ("pca-plot", "pmap-plot"):
+        # An axis change redraws only PCA, so a PaCMAP selection stays on screen
+        axis_only = set(ctx.triggered_prop_ids.values()) <= _PCA_AXIS_IDS
+        if axis_only and current and current["plot"] == "pmap-plot":
+            raise PreventUpdate
         return None
     selected = pca_selected if plot_id == "pca-plot" else pmap_selected
     entity_ids = [
@@ -1941,54 +1945,41 @@ def resolve_export(
 
 
 # plotting callbacks
-@app.callback(
-    [
-        Output(component_id="pca-plot", component_property="figure"),
-        Output(component_id="pmap-plot", component_property="figure"),
-        Output("global-alert-container", "children", allow_duplicate=True),
-    ],
-    [
-        Input("working-data", "data"),
-        Input("map", "selectedData"),
-        Input("plot-group-dropdown-1", "value"),
-        Input("plot-group-dropdown-2", "value"),
-        Input("date-range-slider", "value"),
-        Input("custom-color-overrides", "data"),
-        Input("pca-x-component", "value"),
-        Input("pca-y-component", "value"),
-    ],
-    [
-        State(component_id="meta-data", component_property="data"),
-        State(component_id="pmap-neighbors", component_property="value"),
-    ],
-    prevent_initial_call=True,
+# One per biplot, so a PCA axis change doesn't rebuild PaCMAP. Separate callbacks
+# rather than `no_update`: Dash drops a superseded request's response, which could
+# leave the untouched plot stale.
+_BIPLOT_INPUTS = (
+    Input("working-data", "data"),
+    Input("map", "selectedData"),
+    Input("plot-group-dropdown-1", "value"),
+    Input("plot-group-dropdown-2", "value"),
+    Input("date-range-slider", "value"),
+    Input("custom-color-overrides", "data"),
 )
-@log_and_prevent_update(
-    "app.callbacks.plotting", fallback=(*DataPlotter.empty_figs(), dash.no_update)
-)
-def plot_data(
+_PCA_AXIS_IDS = {"pca-x-component", "pca-y-component"}
+
+
+def _build_data_plotter(
     working_data: Optional[dict],
     selectedData: Optional[dict],
     plot_group_1: Optional[str],
     plot_group_2: Optional[str],
     date_range: Optional[List[int]],
     custom_color_overrides: Optional[str],
-    pca_x_component: Optional[str],
-    pca_y_component: Optional[str],
     meta_data: Optional[Any],
-    n_neighbors: Optional[int],
-) -> Tuple[Any, Any, Any]:
-    """Rebuild the PCA and PaCMAP biplots from the current working data/selection."""
+) -> Tuple[Optional[DataPlotter], Any]:
+    """`(plotter, alert)` for the current working data/selection; the plotter
+    is None when there is nothing to plot."""
     sid = _sid_of(working_data)
     if sid is None or meta_data is None:
-        return (*DataPlotter.empty_figs(), dash.no_update)
+        return None, dash.no_update
 
     try:
         frames = _store().get_working(sid)
         meta_data = _resolve_meta(meta_data)
     except StateMissing:
         logger.warning("Plot requested for expired session %s", sid)
-        return (*DataPlotter.empty_figs(), _expired_alert())
+        return None, _expired_alert()
 
     overrides = load_store(custom_color_overrides) or {}
     if overrides:
@@ -2003,11 +1994,76 @@ def plot_data(
         [plot_group_1, plot_group_2],
         date_range,
     )
-    fig_pca = data_plotter.plot_pca(
-        x_col=pca_x_component or "PC1", y_col=pca_y_component or "PC2"
+    return data_plotter, dash.no_update
+
+
+@app.callback(
+    Output("pca-plot", "figure"),
+    Output("global-alert-container", "children", allow_duplicate=True),
+    [*_BIPLOT_INPUTS, Input("pca-x-component", "value"), Input("pca-y-component", "value")],
+    State("meta-data", "data"),
+    prevent_initial_call=True,
+)
+@log_and_prevent_update("app.callbacks.plotting", fallback=(empty_fig(), dash.no_update))
+def plot_pca_biplot(
+    working_data: Optional[dict],
+    selectedData: Optional[dict],
+    plot_group_1: Optional[str],
+    plot_group_2: Optional[str],
+    date_range: Optional[List[int]],
+    custom_color_overrides: Optional[str],
+    pca_x_component: Optional[str],
+    pca_y_component: Optional[str],
+    meta_data: Optional[Any],
+) -> Tuple[Any, Any]:
+    """Rebuild the PCA biplot."""
+    data_plotter, alert = _build_data_plotter(
+        working_data,
+        selectedData,
+        plot_group_1,
+        plot_group_2,
+        date_range,
+        custom_color_overrides,
+        meta_data,
     )
-    fig_pmap = data_plotter.plot_pmap(n_neighbors=n_neighbors)
-    return fig_pca, fig_pmap, dash.no_update
+    if data_plotter is None:
+        return empty_fig(), alert
+    fig = data_plotter.plot_pca(x_col=pca_x_component or "PC1", y_col=pca_y_component or "PC2")
+    return fig, alert
+
+
+@app.callback(
+    Output("pmap-plot", "figure"),
+    Output("global-alert-container", "children", allow_duplicate=True),
+    list(_BIPLOT_INPUTS),
+    State("meta-data", "data"),
+    State("pmap-neighbors", "value"),
+    prevent_initial_call=True,
+)
+@log_and_prevent_update("app.callbacks.plotting", fallback=(empty_fig(), dash.no_update))
+def plot_pmap_biplot(
+    working_data: Optional[dict],
+    selectedData: Optional[dict],
+    plot_group_1: Optional[str],
+    plot_group_2: Optional[str],
+    date_range: Optional[List[int]],
+    custom_color_overrides: Optional[str],
+    meta_data: Optional[Any],
+    n_neighbors: Optional[int],
+) -> Tuple[Any, Any]:
+    """Rebuild the PaCMAP biplot."""
+    data_plotter, alert = _build_data_plotter(
+        working_data,
+        selectedData,
+        plot_group_1,
+        plot_group_2,
+        date_range,
+        custom_color_overrides,
+        meta_data,
+    )
+    if data_plotter is None:
+        return empty_fig(), alert
+    return data_plotter.plot_pmap(n_neighbors=n_neighbors), alert
 
 
 # TURN OFF FOR DEPLOYMENT WITH GUNICORN

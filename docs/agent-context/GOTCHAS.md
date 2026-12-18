@@ -9,7 +9,9 @@ are in [BUGS.md](BUGS.md).
   `update_map` on `meta-data`) won't re-fire.
 - **Graph `selectedData` goes stale.** Dash keeps it across redraws and selections on other
   graphs. Don't read biplot selections directly; use `plot-selection-store`
-  (`track_plot_selection`), and add any new biplot redraw trigger to its Inputs.
+  (`track_plot_selection`), and add any new biplot redraw trigger to its Inputs. A trigger that
+  redraws only one biplot must keep the other's selection (see the PCA axis case there).
+- **The two biplot callbacks share `_BIPLOT_INPUTS`**: a new redraw trigger for both goes there.
 - **A new Apply input has several homes**: `ApplyInputs` and `pending_changes` (`pending.py`),
   `_APPLY_INPUTS` and the callbacks that unpack it (`highlight_apply_button`, `request_export`,
   `resolve_export`), the `applied` record in `process_working_data`, and the reduction cache key.
@@ -39,7 +41,7 @@ are in [BUGS.md](BUGS.md).
 
 ## Known gaps
 
-- **Reduction cache**: bump `REDUCTION_CACHE_VERSION` (`state_store.py`) when the PCA/PaCMAP
+- **Reduction caches** (whole result and PaCMAP-only): bump `REDUCTION_CACHE_VERSION` (`state_store.py`) when the PCA/PaCMAP
   pipeline changes, or old results are served for up to 24 h after their last use. Add any new Apply input to
   the key in `process_working_data`.
 - **Provenance** (`provenance.py`) reads fit settings from the optional `fit_info` dict. A new

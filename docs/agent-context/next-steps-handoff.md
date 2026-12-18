@@ -3,28 +3,11 @@
 None started; confirm with the user before starting one. Current architecture is in
 [codebase-map.md](codebase-map.md), traps in [GOTCHAS.md](GOTCHAS.md).
 
-1. **Speed improvements.** Suggested next; investigated, nothing implemented. Proposed to the user
-   as three changes on `feature/speed-improvements`; they haven't yet said which to do.
-   a) **Cache PaCMAP on its numeric input** (user's idea). `reduction_cache_key` hashes all of
-   `df.parquet`, so a new custom group (or a re-upload with other group/colour columns) reruns
-   PaCMAP although no analyte changed. Key a second cache on the scaled matrix from
-   `clr_transform_scale`, analyte names, `n_neighbors` and library versions; store coordinates and
-   the `pacmap` part of `fit_info`, then join metadata back with `make_df_for_biplot`. Colour
-   changes already don't recompute. PCA is too cheap to cache.
-   b) **Faster biplots.** `make_base_scatter_plot` spends much of its time in Plotly validation.
-   Plain-dict traces were about 2x faster in a prototype (output not compared, and the existing
-   tests expect a `Figure`). One `add_traces` call instead of many made no difference.
-   c) **Redraw only what changed.** `plot_data` rebuilds both biplots on every trigger, e.g. a PCA
-   axis change also rebuilds PaCMAP.
-
-   Local timings (synthetic, 20 analytes; PaCMAP 0.8.0 without `faiss`, so the image will differ;
-   browser rendering not timed):
-
-   | Rows / locations | PaCMAP | PCA | One biplot |
-   |---|---|---|---|
-   | 1,000 / 50 | 0.9 s | 0.03 s | 1.1 s |
-   | 5,000 / 100 | 2.2 s | 0.01 s | 2.4 s |
-   | 20,000 / 300 | 21 s | 0.02 s | 7.5 s |
+1. **Speed improvements.** Done on `feature/speed-improvements` (not merged, not yet seen in the
+   running app): PaCMAP is reused while its numeric input is unchanged, and a PCA axis change
+   redraws only PCA. **Declined:** plain-dict Plotly traces for faster biplots, because the user
+   doesn't want to bypass Plotly validation. Biplot building (~7.5 s each at 20k rows locally)
+   therefore remains the main redraw cost.
 
 2. **Production Redis tuning.** `maxmemory 1gb` is a placeholder; size it from real parquet sizes and
    the uncapped provenance history (mostly sample IDs; one group on 7,700 samples was ~150 KB).
