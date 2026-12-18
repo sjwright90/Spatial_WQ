@@ -48,6 +48,12 @@ BUTTON_STYLE = {
     "padding": "0px 10px",
 }
 
+APPLY_PENDING_STYLE = {
+    **BUTTON_STYLE,
+    "background-color": "#ffc107",
+    "border": "2px solid #b38600",
+}
+
 DROPDOWN_NUM_STYLE = {
     "width": "100px",
     "margin-bottom": "10px",

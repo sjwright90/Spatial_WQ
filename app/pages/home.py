@@ -459,6 +459,31 @@ mapping_modal = dbc.Modal(
     backdrop="static",
 )
 
+# Shown when a download is requested while Apply inputs or the dataset have
+# changed since the last Apply; app.py picks which buttons are visible.
+export_pending_modal = dbc.Modal(
+    [
+        dbc.ModalHeader(dbc.ModalTitle("Changes not applied")),
+        dbc.ModalBody(id="export-pending-message"),
+        dbc.ModalFooter(
+            [
+                html.Button(
+                    "Drop changes and download", id="export-drop-button", style=BUTTON_STYLE
+                ),
+                html.Button(
+                    "Apply changes and download", id="export-apply-button", style=BUTTON_STYLE
+                ),
+                html.Button(
+                    "Download without applying", id="export-skip-button", style=BUTTON_STYLE
+                ),
+                html.Button("Cancel", id="export-cancel-button", style=BUTTON_STYLE),
+            ]
+        ),
+    ],
+    id="export-pending-modal",
+    is_open=False,
+)
+
 map_div = html.Div(
     children=[
         dcc.Graph(
@@ -597,6 +622,7 @@ main_content = html.Div(
     children=[
         uploaders,
         mapping_modal,
+        export_pending_modal,
         plots_div,
         action_buttons,
         selector_div,
@@ -619,6 +645,12 @@ def create_page_map():
             dcc.Store(id="session", storage_type="memory"),
             dcc.Store(id="working-data"),
             dcc.Store(id="side_click"),
+            # Downloads fire off these, not their buttons, so the pending-changes
+            # popup can sit in between.
+            dcc.Store(id="export-session-request"),
+            dcc.Store(id="export-colors-request"),
+            dcc.Store(id="export-groups-request"),
+            dcc.Store(id="export-pending-target"),
             dcc.Store(id="map-relayout-store"),
             dcc.Store(
                 id="raw-upload-store"

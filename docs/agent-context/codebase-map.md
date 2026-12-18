@@ -33,6 +33,7 @@ app/
     data_process.py       subsetting, colour dicts, coordinates, export frames, legacy JSON
     state_store.py        StateStore: all Redis state, snapshots, zip bundles
     provenance.py         history events for the zip's provenance.json
+    pending.py            screen inputs vs. the ones results were calculated from
     compositional_data_functions.py   CLR transform and scaling
     dimension_reduction_functions.py  PCA (up to 5 components) and PaCMAP
     clustering_functions.py           KMeans for auto-generated custom groups
@@ -54,7 +55,7 @@ test/src/                 one test file per module; test_app_state_callbacks.py 
 |---|---|
 | `dcc.Store` `sid` | uuid per page load (`app.layout` is a callable) |
 | `session`, `meta-data`, `working-data` | `{sid, ver}` tokens only; a new `ver` re-fires dependents |
-| Redis db 1, `wq:{sid}:*` | `raw` (15 min), `df` (parquet), `meta` (session doc), `dr:pca/pmap/ldg/info`, `provenance`, `clustering`; 24 h sliding TTL |
+| Redis db 1, `wq:{sid}:*` | `raw` (15 min), `df` (parquet), `meta` (session doc), `dr:pca/pmap/ldg/info`, `provenance`, `clustering`, `applied`; 24 h sliding TTL |
 | Redis db 1, `wq:cache:{hash}:dr:*` | PCA/PaCMAP results shared across tabs and users; 24 h sliding TTL |
 | Redis db 0, `session:{user}:{name}:df\|meta\|provenance` | saved snapshots, 1 week |
 | Browser only | `raw-upload-store`, `custom-color-overrides`, `custom-group-draft`, `plot-selection-store`, `map-relayout-store`, `side_click`, `date-filter-bounds-store` |
@@ -97,6 +98,11 @@ Design decisions:
 3. `plot_data` rebuilds both biplots through `DataPlotter` when working data, map selection,
    group dropdowns, year slider, colour overrides or PCA axes change.
 
+**Pending changes**: Apply records its inputs and the dataset hash in `wq:{sid}:applied`, which a
+new upload or session load deletes. `highlight_apply_button` colours Apply when there is no record
+or the screen (or dataset, after a custom group) differs from it. `plotting_data` can't be used for
+this: it holds upload defaults before the first Apply.
+
 The **date filter** (pickers) limits which rows are computed, on Apply. The **year slider** only
 limits which computed points are shown.
 
@@ -128,6 +134,10 @@ The panel collects categories in `custom-group-draft`, filled one of three ways:
   events with environment, dataset hash and fit settings. Documentation only; never replayed. A new
   upload resets it, and older zips or snapshots load without it.
 - **CSV exports**: colour mapping, and custom group assignments.
+- **Download guard**: the three download buttons go through `request_export`, and each download
+  callback fires off its `export-*-request` store. While results are out of date a popup comes
+  first (`resolve_export`: drop input changes, Apply, or download as is). Never-calculated
+  sessions aren't guarded, nor is "Store session".
 
 ## External services
 

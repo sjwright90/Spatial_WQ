@@ -294,6 +294,125 @@ class TestServerSideFlow(unittest.TestCase):
         self.assertEqual(new_session_t["sid"], other)
         self.assertEqual(len(self.store.get_df_master(other)), 30)
 
+    # -- pending changes -----------------------------------------------------
+    def _applied_session(self):
+        """Upload and Apply; returns (session token, on-screen Apply inputs)."""
+        meta_t, session_t, *_ = self._upload_and_confirm()
+        _, session_t, _ = self._apply(meta_t, session_t)
+        return session_t, self._screen(session_t)
+
+    def _screen(self, session_t) -> list:
+        """What the five Apply inputs show once the session's callbacks have run."""
+        dropdowns = self.app.update_dropdowns(session_t)
+        dates = self.app.update_date_filter_picker(session_t)[1:3]
+        return [dropdowns[7], dropdowns[9], dropdowns[10], *dates]
+
+    def _request(self, button, session_t, inputs):
+        clicks = [1 if b == button else None for b in self.app._EXPORT_TARGETS]
+        with _fake_callback_context(f"{button}.n_clicks"):
+            return self.app.request_export(*clicks, session_t, *inputs)
+
+    def _resolve(self, choice, session_t, inputs, target="session"):
+        with _fake_callback_context(f"export-{choice}-button.n_clicks"):
+            return self.app.resolve_export(
+                1, 1, 1, 1, target, session_t, *inputs, "Grp", "Grp", "Grp"
+            )
+
+    def test_apply_records_inputs_and_new_dataset_clears_them(self):
+        session_t, _ = self._applied_session()
+        record = self.store.get_applied(self.sid)
+        self.assertEqual(record["analytes"], ["Zn", "Cu", "Pb"])
+        self.assertEqual(record["n_neighbors"], 5)
+        self.assertEqual(record["dataset_sha256"], dataset_hash(self.store.get_bytes(self.sid, "df")))
+
+        bundle = self.store.export_bundle(self.sid)
+        self.app.save_session_data_to_redis(1, session_t, "alice", "run1", self.sid)
+        for reload in (
+            self._upload_and_confirm,
+            lambda: self.store.import_bundle(self.sid, bundle),
+            lambda: self.app.load_session_data(1, "alice", "run1", self.sid),
+        ):
+            self.store.put_applied(self.sid, record)
+            reload()
+            self.assertIsNone(self.store.get_applied(self.sid))
+
+    def test_apply_button_highlighted_only_while_out_of_date(self):
+        highlight = self.app.highlight_apply_button
+        normal, pending = self.app.BUTTON_STYLE, self.app.APPLY_PENDING_STYLE
+        self.assertEqual(highlight([], [], 15, None, None, None, None)[0], normal)
+
+        _, session_t, *_ = self._upload_and_confirm()
+        inputs = self._screen(session_t)
+        self.assertEqual(highlight(*inputs, session_t, None), (pending, "Not calculated yet"))
+
+        session_t, inputs = self._applied_session()
+        self.assertEqual(highlight(*inputs, session_t, None), (normal, ""))
+        inputs[0] = ["Zn", "Cu"]
+        self.assertEqual(highlight(*inputs, session_t, None), (pending, "Not applied: analytes"))
+
+    def test_export_passes_through_when_nothing_is_pending(self):
+        for button, position in (("download-session-button", 6), ("download-color-mapping-button", 7)):
+            session_t, inputs = self._applied_session()
+            out = self._request(button, session_t, inputs)
+            self.assertFalse(out[0])
+            self.assertIsInstance(out[position], str)
+
+        _, session_t, *_ = self._upload_and_confirm()  # never calculated
+        out = self._request("download-session-button", session_t, self._screen(session_t))
+        self.assertFalse(out[0])
+        self.assertIsInstance(out[6], str)
+
+    def test_export_opens_popup_for_changed_inputs_or_new_group(self):
+        session_t, inputs = self._applied_session()
+        changed = [["Zn"], *inputs[1:]]
+        out = self._request("download-session-button", session_t, changed)
+        self.assertEqual(out[:2], (True, "session"))
+        self.assertIs(out[6], dash.no_update)
+        self.assertEqual(out[5], {"display": "none"})  # no "Download without applying"
+
+        # no custom group yet, so the groups button has nothing to guard
+        self.assertFalse(self._request("download-custom-groups-button", session_t, changed)[0])
+
+        ids = self.store.get_df_master(self.sid)["ENTITY_ID"].tolist()
+        session_t = self.app.finalize_custom_group(1, "Mine", {"Low": ids[:10]}, session_t)[0]
+        out = self._request("download-custom-groups-button", session_t, inputs)
+        self.assertEqual(out[:2], (True, "groups"))
+        self.assertEqual(out[3], "Apply and download")
+        self.assertEqual(out[4], {"display": "none"})  # nothing to drop
+
+    def test_popup_apply_recalculates_then_requests_download(self):
+        session_t, inputs = self._applied_session()
+        inputs[0] = ["Zn", "Cu"]
+        out = self._resolve("apply", session_t, inputs)
+        self.assertFalse(out[0])
+        self.assertIsInstance(out[1], str)
+        self.assertEqual(out[4]["sid"], self.sid)
+        self.assertEqual(out[5]["sid"], self.sid)
+        self.assertEqual(self.store.get_applied(self.sid)["analytes"], ["Zn", "Cu"])
+
+    def test_popup_apply_that_fails_downloads_nothing(self):
+        session_t, inputs = self._applied_session()
+        inputs[2] = None
+        out = self._resolve("apply", session_t, inputs)
+        self.assertIs(out[1], dash.no_update)
+        self.assertIn("nothing was downloaded", out[6].children)
+        self.assertEqual(self.store.get_applied(self.sid)["n_neighbors"], 5)
+
+    def test_popup_drop_restores_applied_inputs_and_cancel_does_nothing(self):
+        session_t, inputs = self._applied_session()
+        changed = [["Zn"], ["S0"], 10, "2020-02-01", "2020-03-01"]
+        out = self._resolve("drop", session_t, changed, target="colors")
+        self.assertIsInstance(out[2], str)
+        self.assertEqual(list(out[7:]), inputs)
+
+        out = self._resolve("cancel", session_t, changed)
+        self.assertFalse(out[0])
+        self.assertTrue(all(value is dash.no_update for value in out[1:]))
+
+        out = self._resolve("skip", session_t, changed, target="groups")
+        self.assertIsInstance(out[3], str)
+        self.assertTrue(all(value is dash.no_update for value in out[7:]))
+
     def _events(self, sid=None) -> list:
         return self.store.get_provenance(sid or self.sid)["events"]
 
