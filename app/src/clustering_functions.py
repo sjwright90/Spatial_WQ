@@ -25,7 +25,9 @@ FEATURE_SPACE_PCA = "pca"
 FEATURE_SPACE_CHOICES = (FEATURE_SPACE_CLR, FEATURE_SPACE_PCA)
 
 
-def run_kmeans(df_features: DataFrame, n_clusters: int) -> np.ndarray:
+def run_kmeans(
+    df_features: DataFrame, n_clusters: int, fit_info: Optional[dict] = None
+) -> np.ndarray:
     """Fit KMeans on `df_features` and return one integer cluster label
     (0-indexed) per row.
 
@@ -35,18 +37,24 @@ def run_kmeans(df_features: DataFrame, n_clusters: int) -> np.ndarray:
         Fully numeric feature matrix, one row per sample.
     n_clusters : int
         Number of clusters to fit.
+    fit_info : dict, optional
+        Filled with the KMeans settings, for provenance.
 
     Returns
     -------
     np.ndarray
         Cluster label per row, same order as `df_features`.
     """
-    return KMeans(n_clusters=n_clusters, random_state=42, n_init=10).fit_predict(
-        df_features.values
-    )
+    kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+    labels = kmeans.fit_predict(df_features.values)
+    if fit_info is not None:
+        fit_info["kmeans"] = {"params": kmeans.get_params(), "n_iter": int(kmeans.n_iter_)}
+    return labels
 
 
-def build_pca_feature_matrix(df_clr: DataFrame, analytes: List[str]) -> DataFrame:
+def build_pca_feature_matrix(
+    df_clr: DataFrame, analytes: List[str], fit_info: Optional[dict] = None
+) -> DataFrame:
     """Raw (unscaled) PCA scores for every computed component.
 
     This is deliberately NOT `dimension_reduction_functions.make_df_for_biplot`'s
@@ -61,6 +69,8 @@ def build_pca_feature_matrix(df_clr: DataFrame, analytes: List[str]) -> DataFram
         CLR-transformed + scaled analyte dataframe (see `clr_transform_scale`).
     analytes : list
         Analyte columns of `df_clr` to run PCA on.
+    fit_info : dict, optional
+        Filled with the PCA settings, for provenance.
 
     Returns
     -------
@@ -69,7 +79,9 @@ def build_pca_feature_matrix(df_clr: DataFrame, analytes: List[str]) -> DataFram
         analytes/samples), same index as `df_clr`.
     """
     n_components = max(1, min(MAX_PCA_COMPONENTS, len(analytes), len(df_clr)))
-    _, trns_df, _ = pca_loading_matrix(df_clr[analytes], n_components=n_components)
+    pca_obj, trns_df, _ = pca_loading_matrix(df_clr[analytes], n_components=n_components)
+    if fit_info is not None:
+        fit_info["pca"] = {"params": pca_obj.get_params(), "scores": "unscaled"}
     columns = [f"PC{i + 1}" for i in range(n_components)]
     return DataFrame(trns_df, columns=columns, index=df_clr.index)
 
@@ -86,6 +98,7 @@ def process_clustering(
     n_clusters: int,
     col_date: Optional[str] = None,
     date_range: Optional[Sequence[str]] = None,
+    fit_info: Optional[dict] = None,
 ) -> DataFrame:
     """Subset `df` to the selected date range/locations/analytes, build a
     feature matrix in `feature_space`, and run KMeans on it.
@@ -118,6 +131,8 @@ def process_clustering(
         cluster assignment.
     date_range : list of str, optional
         `[start_date, end_date]`, inclusive. No filtering applied if None.
+    fit_info : dict, optional
+        Filled with the row count and transform/KMeans settings.
 
     Returns
     -------
@@ -145,7 +160,7 @@ def process_clustering(
     df, cols_numeric_all, cols_numeric_clr_subset = subset_df_numericFeatures(
         df, cols_numeric_simple, cols_numeric_clr, feature_selection
     )
-    df_clr = clr_transform_scale(df, cols_numeric_all, cols_numeric_clr_subset)
+    df_clr = clr_transform_scale(df, cols_numeric_all, cols_numeric_clr_subset, fit_info)
 
     if not isinstance(n_clusters, int) or not (2 <= n_clusters <= len(df_clr)):
         raise ValueError(
@@ -154,9 +169,9 @@ def process_clustering(
         )
 
     if feature_space == FEATURE_SPACE_PCA:
-        feature_matrix = build_pca_feature_matrix(df_clr, cols_numeric_all)
+        feature_matrix = build_pca_feature_matrix(df_clr, cols_numeric_all, fit_info)
     else:
         feature_matrix = df_clr[cols_numeric_all]
 
-    labels = run_kmeans(feature_matrix, n_clusters)
+    labels = run_kmeans(feature_matrix, n_clusters, fit_info)
     return DataFrame({col_entity_id: df_clr[col_entity_id].values, "cluster": labels})

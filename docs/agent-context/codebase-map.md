@@ -32,6 +32,7 @@ app/
     data_manager.py       DataPreprocessor, DataPlotter, SessionManager
     data_process.py       subsetting, colour dicts, coordinates, export frames, legacy JSON
     state_store.py        StateStore: all Redis state, snapshots, zip bundles
+    provenance.py         history events for the zip's provenance.json
     compositional_data_functions.py   CLR transform and scaling
     dimension_reduction_functions.py  PCA (up to 5 components) and PaCMAP
     clustering_functions.py           KMeans for auto-generated custom groups
@@ -53,9 +54,9 @@ test/src/                 one test file per module; test_app_state_callbacks.py 
 |---|---|
 | `dcc.Store` `sid` | uuid per page load (`app.layout` is a callable) |
 | `session`, `meta-data`, `working-data` | `{sid, ver}` tokens only; a new `ver` re-fires dependents |
-| Redis db 1, `wq:{sid}:*` | `raw` (15 min), `df` (parquet), `meta` (session doc), `dr:pca/pmap/ldg/info`; 24 h sliding TTL |
+| Redis db 1, `wq:{sid}:*` | `raw` (15 min), `df` (parquet), `meta` (session doc), `dr:pca/pmap/ldg/info`, `provenance`, `clustering`; 24 h sliding TTL |
 | Redis db 1, `wq:cache:{hash}:dr:*` | PCA/PaCMAP results shared across tabs and users; 24 h sliding TTL |
-| Redis db 0, `session:{user}:{name}:df\|meta` | saved snapshots, 1 week |
+| Redis db 0, `session:{user}:{name}:df\|meta\|provenance` | saved snapshots, 1 week |
 | Browser only | `raw-upload-store`, `custom-color-overrides`, `custom-group-draft`, `plot-selection-store`, `map-relayout-store`, `side_click`, `date-filter-bounds-store` |
 
 The session doc holds `meta_data` (column keys, colour and marker dicts, coordinates),
@@ -120,9 +121,12 @@ The panel collects categories in `custom-group-draft`, filled one of three ways:
 
 ### 5. Save, load, export
 
-- **Save/load** copies `df` and `meta` between db 1 and db 0. PCA/PaCMAP results are not saved, so
+- **Save/load** copies `df`, `meta` and `provenance` between db 1 and db 0. PCA/PaCMAP results are not saved, so
   click Apply after loading.
-- **Zip** download/upload carries `df.parquet` + `meta.json`.
+- **Zip** download/upload carries `df.parquet` + `meta.json` + `provenance.json`.
+- **Provenance** (`provenance.py`): an append-only history of `upload`, `apply` and `custom_group`
+  events with environment, dataset hash and fit settings. Documentation only; never replayed. A new
+  upload resets it, and older zips or snapshots load without it.
 - **CSV exports**: colour mapping, and custom group assignments.
 
 ## External services

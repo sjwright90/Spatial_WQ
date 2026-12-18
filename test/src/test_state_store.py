@@ -215,9 +215,11 @@ class TestBundle(unittest.TestCase):
         self.store.put_session("s1", session_doc())
         self.store.put_df_master("s1", sample_df(), "Sample_Date")
 
-    def test_bundle_contains_exactly_df_and_meta(self):
+    def test_bundle_contains_exactly_df_meta_and_provenance(self):
         with zipfile.ZipFile(io.BytesIO(self.store.export_bundle("s1"))) as zf:
-            self.assertEqual(sorted(zf.namelist()), ["df.parquet", "meta.json"])
+            self.assertEqual(
+                sorted(zf.namelist()), ["df.parquet", "meta.json", "provenance.json"]
+            )
 
     def test_bundle_round_trip_into_new_sid(self):
         self.store.put_json("s2", "dr:info", {"expl_var": [1.0]})

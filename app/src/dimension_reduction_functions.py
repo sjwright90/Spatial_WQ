@@ -20,7 +20,11 @@ MAX_PCA_COMPONENTS = 5
 
 
 def run_pca(
-    df: DataFrame, cat_cols: list, analytes: list, n_components: int = MAX_PCA_COMPONENTS
+    df: DataFrame,
+    cat_cols: list,
+    analytes: list,
+    n_components: int = MAX_PCA_COMPONENTS,
+    fit_info: Optional[dict] = None,
 ) -> tuple:
     """
     Run PCA on a dataframe.
@@ -38,6 +42,8 @@ def run_pca(
         min(n_components, n_analytes, n_samples) since PCA can't return more
         components than that - selectable-PC-pair plotting (PC1 vs PC3, etc.)
         needs more than 2 components available whenever the data supports it.
+    fit_info : dict, optional
+        Filled with the PCA settings, for provenance.
 
     Returns
     -----
@@ -55,10 +61,23 @@ def run_pca(
     )
     df_plot = make_df_for_biplot(trns_df, df, col_list=cat_cols, num_comp=n_components)
     expl_var = pca_obj.explained_variance_ratio_.tolist()
+    if fit_info is not None:
+        fit_info["pca"] = {
+            "params": pca_obj.get_params(),
+            "n_components": int(pca_obj.n_components_),
+            "svd_solver_used": getattr(pca_obj, "_fit_svd_solver", None),
+            "explained_variance_ratio": expl_var,
+        }
     return df_plot, ldg_df, expl_var
 
 
-def run_pmap(df: DataFrame, cat_cols: list, analytes: list, n_neighbors: int = 15):
+def run_pmap(
+    df: DataFrame,
+    cat_cols: list,
+    analytes: list,
+    n_neighbors: int = 15,
+    fit_info: Optional[dict] = None,
+):
     """
     Run PacMAP on a dataframe.
 
@@ -72,13 +91,23 @@ def run_pmap(df: DataFrame, cat_cols: list, analytes: list, n_neighbors: int = 1
         Analytes to run PCA on.
     n_neighbors : int, default 15
         Number of neighbors for PacMAP.
+    fit_info : dict, optional
+        Filled with the PaCMAP settings, for provenance.
 
     Returns
     -----
     df_pmap
         Dataframe for plotting biplot.
     """
-    pmap_trns = pacmap.PaCMAP(n_neighbors=n_neighbors, random_state=42).fit_transform(df[analytes])
+    pmap = pacmap.PaCMAP(n_neighbors=n_neighbors, random_state=42)
+    pmap_trns = pmap.fit_transform(df[analytes])
+    if fit_info is not None:
+        resolved = ("n_neighbors", "n_MN", "n_FP", "num_iters", "lr", "distance", "pca_solution")
+        fit_info["pacmap"] = {
+            "params": {k: v for k, v in pmap.get_params().items() if not k.startswith("pair_")},
+            "resolved": {name: getattr(pmap, name, None) for name in resolved},
+            "init": "pca (library default)",
+        }
     df_pmap = make_df_for_biplot(pmap_trns, df, col_list=cat_cols, prefix="PMAP")
     return df_pmap
 
@@ -168,6 +197,7 @@ def process_dimension_reduction(
     n_neighbors,
     col_date: Optional[str] = None,
     date_range: Optional[Sequence[str]] = None,
+    fit_info: Optional[dict] = None,
 ) -> Tuple[Tuple[DataFrame, DataFrame, list], DataFrame]:
     """
     Subset `df` to the selected date range/locations/analytes, CLR+scale it,
@@ -198,6 +228,8 @@ def process_dimension_reduction(
         display-only "Mask" in `DataPlotter.df_between_dates`.
     date_range : list of str, optional
         `[start_date, end_date]`, inclusive. No filtering applied if None.
+    fit_info : dict, optional
+        Filled with the row count and transform/PCA/PaCMAP settings.
 
     Returns
     -------
@@ -218,7 +250,10 @@ def process_dimension_reduction(
     df, cols_numeric_all, cols_numeric_clr = subset_df_numericFeatures(
         df, cols_numeric_simple, cols_numeric_clr, feature_selection
     )
-    df_clr = clr_transform_scale(df, cols_numeric_all, cols_numeric_clr)
-    df_plot_pca, ldg_df, expl_var = run_pca(df_clr, cols_meta, cols_numeric_all)
-    df_plot_pmap = run_pmap(df_clr, cols_meta, cols_numeric_all, n_neighbors)
+    df_clr = clr_transform_scale(df, cols_numeric_all, cols_numeric_clr, fit_info)
+    df_plot_pca, ldg_df, expl_var = run_pca(df_clr, cols_meta, cols_numeric_all, fit_info=fit_info)
+    extra = {} if fit_info is None else {"fit_info": fit_info}
+    df_plot_pmap = run_pmap(df_clr, cols_meta, cols_numeric_all, n_neighbors, **extra)
+    if fit_info is not None:
+        fit_info["biplot_scaling"] = "each component divided by its range (max - min)"
     return (df_plot_pca, ldg_df, expl_var), df_plot_pmap
