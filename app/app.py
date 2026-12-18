@@ -1243,7 +1243,58 @@ def open_blank_custom_group_modal(
     return True, options, [], draft, _render_custom_group_preview(draft)
 
 
-# CUSTOM GROUP: pre-populate the assignment dropdown from a map/plot lasso select
+# CUSTOM GROUP: remember only the latest biplot lasso. Dash keeps a graph's
+# selectedData across redraws and selections on other graphs, so it can't be read
+# directly. Every non-selection Input here mirrors a plot_data redraw trigger.
+@app.callback(
+    Output("plot-selection-store", "data"),
+    Input("pca-plot", "selectedData"),
+    Input("pmap-plot", "selectedData"),
+    Input("working-data", "data"),
+    Input("map", "selectedData"),
+    Input("plot-group-dropdown-1", "value"),
+    Input("plot-group-dropdown-2", "value"),
+    Input("date-range-slider", "value"),
+    Input("custom-color-overrides", "data"),
+    Input("pca-x-component", "value"),
+    Input("pca-y-component", "value"),
+    State("plot-selection-store", "data"),
+    prevent_initial_call=True,
+)
+@log_and_prevent_update("app.callbacks.custom_group", fallback=None)
+def track_plot_selection(
+    pca_selected: Optional[dict],
+    pmap_selected: Optional[dict],
+    working_data: Optional[dict],
+    map_selected: Optional[dict],
+    plot_group_1: Optional[str],
+    plot_group_2: Optional[str],
+    date_range: Optional[List[int]],
+    custom_color_overrides: Optional[str],
+    pca_x_component: Optional[str],
+    pca_y_component: Optional[str],
+    current: Optional[dict],
+) -> Optional[dict]:
+    """Store `{plot, entity_ids}` for the biplot just lassoed; `None` once
+    anything redraws the biplots (the selection box is no longer visible)."""
+    plot_id = ctx.triggered_id
+    if plot_id not in ("pca-plot", "pmap-plot"):
+        return None
+    selected = pca_selected if plot_id == "pca-plot" else pmap_selected
+    entity_ids = [
+        point["customdata"][1]
+        for point in (selected or {}).get("points", [])
+        if point.get("customdata") and len(point["customdata"]) > 1
+    ]
+    if entity_ids:
+        return {"plot": plot_id, "entity_ids": entity_ids}
+    # Deselecting the older plot must not drop the newer plot's selection
+    if current and current["plot"] != plot_id:
+        raise PreventUpdate
+    return None
+
+
+# CUSTOM GROUP: pre-populate the assignment dropdown from a biplot lasso select
 @app.callback(
     Output("custom-group-modal", "is_open", allow_duplicate=True),
     Output("custom-group-assign-entity-dropdown", "options", allow_duplicate=True),
@@ -1251,9 +1302,7 @@ def open_blank_custom_group_modal(
     Output("custom-group-draft", "data", allow_duplicate=True),
     Output("custom-group-categories-preview", "children", allow_duplicate=True),
     Input("create-group-from-selection-button", "n_clicks"),
-    State("map", "selectedData"),
-    State("pca-plot", "selectedData"),
-    State("pmap-plot", "selectedData"),
+    State("plot-selection-store", "data"),
     State("session", "data"),
     State("custom-group-draft", "data"),
     prevent_initial_call=True,
@@ -1261,14 +1310,12 @@ def open_blank_custom_group_modal(
 @log_and_prevent_update("app.callbacks.custom_group", fallback=(dash.no_update,) * 5)
 def populate_custom_group_from_selection(
     n_clicks: Optional[int],
-    map_selected: Optional[dict],
-    pca_selected: Optional[dict],
-    pmap_selected: Optional[dict],
+    plot_selection: Optional[dict],
     session: Optional[dict],
     existing_draft: Optional[dict],
 ) -> tuple:
-    """Open the custom-group panel pre-populated with the union of the map's
-    and both biplots' current lasso/box selection, converted to entity IDs.
+    """Open the custom-group panel pre-populated with the entity IDs of the
+    latest PCA or PaCMAP lasso/box selection (see track_plot_selection).
 
     Since this panel is a non-blocking dbc.Offcanvas (not a dbc.Modal), the
     map/plots stay interactive while it's open - the user can lasso, commit a
@@ -1276,11 +1323,7 @@ def populate_custom_group_from_selection(
     load the new selection, and commit another category, repeating as many
     times as needed. `existing_draft` (already-committed categories) is
     preserved across every call - only the pending (uncommitted) selection in
-    the dropdown is replaced.
-
-    Map selections carry only `loc_id` in `customdata` (see `update_map`), so
-    they're expanded to every entity_id at that location - i.e. every sample
-    date at each selected site, not just the specific point clicked.
+    the dropdown is replaced. Map selections are deliberately ignored.
     """
     sid = _sid_of(session)
     if sid is None:
@@ -1294,40 +1337,19 @@ def populate_custom_group_from_selection(
     date_col = cols_key_meta["date"]
     df_master = store.get_df_master(sid)
     # Restrict to the last-Applied date Filter (see open_blank_custom_group_modal) -
-    # a lasso selection may visually include Filter-excluded points (the map/plots
+    # a lasso selection may visually include Filter-excluded points (the plots
     # aren't Filter-aware), but they silently drop out of df_master here and so
     # can never be assigned to a category.
     date_filter_range = session["plotting_data"].get("date_filter_range_dropdown_value")
     df_master = subset_df_dateRange(df_master, date_col, date_filter_range)
 
-    selected_entity_ids: List[str] = []
-    if map_selected:
-        selected_loc_ids = [
-            point["customdata"][0] for point in map_selected.get("points", []) if point.get("customdata")
-        ]
-        if selected_loc_ids:
-            # loc_id is coerced to string at ingestion (DataPreprocessor), but
-            # a JSON round-trip through the session/dcc.Store can let pandas'
-            # dtype inference turn a numeric-looking loc_id column back into
-            # int64 (see data_manager.py's astype(str) comment) - compare as
-            # strings on both sides so a numeric loc_id in customdata still
-            # matches.
-            selected_loc_ids_str = {str(v) for v in selected_loc_ids}
-            selected_entity_ids.extend(
-                df_master[df_master[loc_id_col].astype(str).isin(selected_loc_ids_str)][
-                    entity_id_col
-                ].tolist()
-            )
-    for plot_selected in (pca_selected, pmap_selected):
-        if plot_selected:
-            selected_entity_ids.extend(
-                point["customdata"][1]
-                for point in plot_selected.get("points", [])
-                if point.get("customdata") and len(point["customdata"]) > 1
-            )
-
+    included = set(df_master[entity_id_col])
     # de-dupe, preserve order
-    selected_entity_ids = list(dict.fromkeys(selected_entity_ids))
+    selected_entity_ids = [
+        entity_id
+        for entity_id in dict.fromkeys((plot_selection or {}).get("entity_ids", []))
+        if entity_id in included
+    ]
 
     options = _build_entity_dropdown_options(df_master, loc_id_col, entity_id_col, date_col)
     draft = existing_draft or {}

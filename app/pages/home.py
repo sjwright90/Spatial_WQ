@@ -629,6 +629,8 @@ def create_page_map():
             dcc.Store(
                 id="custom-group-draft", storage_type="memory"
             ),  # {category_value: [entity_id, ...]} while custom-group-modal is open
+            # {plot, entity_ids} of the latest biplot lasso; None after any redraw
+            dcc.Store(id="plot-selection-store", storage_type="memory"),
             navbar,
             sidebar,
             floating_alert_container,

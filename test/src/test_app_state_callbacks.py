@@ -121,6 +121,64 @@ class TestServerSideFlow(unittest.TestCase):
         self.assertIn("Mine", doc["meta_data"]["cols_key_meta"]["plotting_groups"])
         self.assertIn("Mine", doc["plotting_data"]["map_group_dropdown_options"])
 
+    def _track(self, trigger, pca=None, pmap=None, current=None):
+        prop = "value" if trigger.startswith(("plot-group", "date-range", "pca-")) else "data"
+        if trigger in ("pca-plot", "pmap-plot", "map"):
+            prop = "selectedData"
+        with _fake_callback_context(f"{trigger}.{prop}"):
+            return self.app.track_plot_selection(
+                pca, pmap, None, None, "Grp", "Grp", [2020, 2020], None, "PC1", "PC2", current
+            )
+
+    def test_latest_biplot_selection_wins(self):
+        pca = {"points": [{"customdata": ["S0", "a"]}]}
+        pmap = {"points": [{"customdata": ["S1", "b"]}, {"customdata": ["S2", "c"]}]}
+        self.assertEqual(
+            self._track("pmap-plot", pca, pmap, {"plot": "pca-plot", "entity_ids": ["a"]}),
+            {"plot": "pmap-plot", "entity_ids": ["b", "c"]},
+        )
+        self.assertEqual(
+            self._track("pca-plot", pca, pmap, {"plot": "pmap-plot", "entity_ids": ["b"]}),
+            {"plot": "pca-plot", "entity_ids": ["a"]},
+        )
+
+    def test_any_biplot_redraw_forgets_selection(self):
+        pca = {"points": [{"customdata": ["S0", "a"]}]}
+        current = {"plot": "pca-plot", "entity_ids": ["a"]}
+        for trigger in (
+            "working-data",
+            "map",
+            "plot-group-dropdown-1",
+            "plot-group-dropdown-2",
+            "date-range-slider",
+            "custom-color-overrides",
+            "pca-x-component",
+            "pca-y-component",
+        ):
+            with self.subTest(trigger=trigger):
+                self.assertIsNone(self._track(trigger, pca, current=current))
+
+    def test_deselect_only_clears_the_plot_that_holds_the_selection(self):
+        current = {"plot": "pmap-plot", "entity_ids": ["b"]}
+        with self.assertRaises(dash.exceptions.PreventUpdate):
+            self._track("pca-plot", current=current)
+        self.assertIsNone(self._track("pmap-plot", current=current))
+
+    def test_group_from_selection_lists_only_stored_ids_within_date_filter(self):
+        _, session_t, *_ = self._upload_and_confirm()
+        ids = self.store.get_df_master(self.sid)["ENTITY_ID"].tolist()
+        selection = {"plot": "pca-plot", "entity_ids": [ids[3], ids[1], ids[3]]}
+        populate = self.app.populate_custom_group_from_selection
+        self.assertEqual(populate(1, selection, session_t, None)[2], [ids[3], ids[1]])
+        self.assertEqual(populate(1, None, session_t, None)[2], [])
+
+        doc = self.store.get_session(self.sid)
+        kept_date = ids[1].split("_")[1]  # ENTITY_ID is "{site}_{date}"
+        self.assertNotEqual(ids[3].split("_")[1], kept_date)
+        doc["plotting_data"]["date_filter_range_dropdown_value"] = [kept_date, kept_date]
+        self.store.put_session(self.sid, doc)
+        self.assertEqual(populate(1, selection, session_t, None)[2], [ids[1]])
+
     def test_color_override_apply_updates_server_session(self):
         meta_t, session_t, *_ = self._upload_and_confirm()
         new_session_t, overrides, closed = self.app.apply_color_overrides(

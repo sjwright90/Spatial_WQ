@@ -15,7 +15,6 @@ docker push sjwright90/dash-spatial-app:latest
 The app **requires Redis** (all session state is server-side; set `REDIS_HOST`/`REDIS_PORT`).
 nginx is optional. For a local smoke test run
 `docker compose -f docker-compose.smoke.yml -p wq-smoke up --build` (http://localhost:8081).
-The first deploy of this version needs an image rebuild (adds `pyarrow`, `redis>=4`).
 
 ## 2. First-time droplet setup
 
@@ -59,4 +58,4 @@ docker compose pull app && docker compose up -d app
 - `nginx/templates/app.conf.template` is rendered by the nginx image's envsubst at
   start (only `${SERVER_NAME}` is substituted).
 - Cert state lives in `./certbot` (git-ignored) — back it up or accept re-issuing.
-- Gunicorn: 2 workers, 120 s timeout (matches nginx proxy timeouts).
+- Gunicorn: 4 workers, 360 s timeout (nginx proxy timeouts are 370 s).
