@@ -3,8 +3,8 @@
 None started; confirm with the user before starting one. Current architecture is in
 [codebase-map.md](codebase-map.md), traps in [GOTCHAS.md](GOTCHAS.md).
 
-1. **Speed improvements.** Done on `feature/speed-improvements` (not merged, not yet seen in the
-   running app): PaCMAP is reused while its numeric input is unchanged, and a PCA axis change
+1. **Speed improvements.** Done and merged; the user's smoke test passed.
+   PaCMAP is reused while its numeric input is unchanged, and a PCA axis change
    redraws only PCA. **Declined:** plain-dict Plotly traces for faster biplots, because the user
    doesn't want to bypass Plotly validation. Biplot building (~7.5 s each at 20k rows locally)
    therefore remains the main redraw cost.
