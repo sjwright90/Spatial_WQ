@@ -1,6 +1,7 @@
 # %%
 import base64
 import io
+import uuid
 from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -33,6 +34,7 @@ from src.callbacks import callback_prevent_initial_output
 from src.logging_config import configure_logging, get_logger
 from src.error_handling import log_and_prevent_update, log_and_surface_error
 from src.store_utils import load_store, dump_store
+from src.pending import ApplyInputs, PendingStatus, pending_changes
 from src.provenance import (
     METHOD_MANUAL,
     dataset_hash,
@@ -59,6 +61,8 @@ from pages.home import (
     SIDEBAR_HIDEN,
     CONTENT_STYLE,
     CONTENT_STYLE1,
+    BUTTON_STYLE,
+    APPLY_PENDING_STYLE,
 )
 
 configure_logging()
@@ -484,7 +488,7 @@ def save_session_data_to_redis(
 # DOWNLOAD SESSION AS A ZIP BUNDLE (df.parquet + meta.json)
 @app.callback(
     Output("download-session-json", "data"),
-    Input("download-session-button", "n_clicks"),
+    Input("export-session-request", "data"),
     State("session", "data"),
     prevent_initial_call=True,
 )
@@ -1100,8 +1104,9 @@ def process_working_data(
         [date_filter_start, date_filter_end] if date_filter_start and date_filter_end else None
     )
     # Analyte and location order don't affect the result, so sort them
+    df_bytes = store.get_bytes(sid, "df")
     cache_key = reduction_cache_key(
-        store.get_bytes(sid, "df"),
+        df_bytes,
         {
             "col_loc_id": col_loc_id,
             "col_date": col_date,
@@ -1154,6 +1159,8 @@ def process_working_data(
     }
     session_doc["plotting_data"].update(dct_plotting_data)
     store.put_session(sid, session_doc)
+    applied = ApplyInputs(feature_selection, loc_id_selection, n_neighbors, date_filter_range)
+    store.put_applied(sid, {**asdict(applied), "dataset_sha256": dataset_hash(df_bytes)})
     store.append_provenance(
         sid,
         "apply",
@@ -1645,7 +1652,7 @@ def cancel_custom_group_modal(
 # EXPORT: color mapping CSV (ENTITY_ID -> CATEGORY_COL -> CATEGORY_VALUE -> CATEGORY_COLOR)
 @app.callback(
     Output("download-color-mapping-csv", "data"),
-    Input("download-color-mapping-button", "n_clicks"),
+    Input("export-colors-request", "data"),
     State("session", "data"),
     State("custom-color-overrides", "data"),
     prevent_initial_call=True,
@@ -1676,7 +1683,7 @@ def download_color_mapping_csv(
 # EXPORT: custom group assignment CSV (ENTITY_ID -> LOCATION_ID -> DATE -> [custom columns...])
 @app.callback(
     Output("download-custom-groups-csv", "data"),
-    Input("download-custom-groups-button", "n_clicks"),
+    Input("export-groups-request", "data"),
     State("session", "data"),
     prevent_initial_call=True,
 )
@@ -1706,6 +1713,230 @@ def download_custom_groups_csv(n_clicks: Optional[int], session: Optional[dict])
     )
     logger.info("Downloading custom groups CSV (%d rows)", len(df_export))
     return dcc.send_data_frame(df_export.to_csv, "custom_groups.csv", index=False)
+
+
+# PENDING CHANGES: highlight Apply, and guard the downloads
+_EXPORT_TARGETS = {
+    "download-session-button": "session",
+    "download-color-mapping-button": "colors",
+    "download-custom-groups-button": "groups",
+}
+_APPLY_INPUTS = (
+    ("feature-selection-dropdown", "value"),
+    ("loc-id-dropdown", "value"),
+    ("pmap-neighbors", "value"),
+    ("date-filter-start-picker", "date"),
+    ("date-filter-end-picker", "date"),
+)
+
+
+def _pending_status(sid: str, current: ApplyInputs) -> PendingStatus:
+    """Compare `current` with what `sid`'s results were calculated from.
+    Raises StateMissing if the session has no dataset."""
+    store = _store()
+    session_doc = store.get_session(sid)
+    return pending_changes(
+        store.get_applied(sid),
+        current,
+        dataset_hash(store.get_bytes(sid, "df")),
+        _get_date_filter_bounds(sid, session_doc),
+    )
+
+
+def _export_requests(target: str) -> list:
+    """Values for the three request stores: a fresh one for `target` only."""
+    return [
+        uuid.uuid4().hex if name == target else dash.no_update
+        for name in _EXPORT_TARGETS.values()
+    ]
+
+
+@app.callback(
+    Output("apply-button", "style"),
+    Output("apply-button", "title"),
+    [Input(*component) for component in _APPLY_INPUTS],
+    Input("session", "data"),
+    Input("working-data", "data"),
+    prevent_initial_call=True,
+)
+@log_and_prevent_update("app.callbacks.pending", fallback=(BUTTON_STYLE, ""))
+def highlight_apply_button(
+    analytes: Optional[List[str]],
+    locations: Optional[List[str]],
+    n_neighbors: Optional[int],
+    date_start: Optional[str],
+    date_end: Optional[str],
+    session: Optional[dict],
+    working_data: Optional[dict],
+) -> Tuple[dict, str]:
+    """Colour Apply while the results don't reflect the screen."""
+    sid = _sid_of(session)
+    if sid is None:
+        return BUTTON_STYLE, ""
+    current = ApplyInputs.from_values(analytes, locations, n_neighbors, date_start, date_end)
+    try:
+        status = _pending_status(sid, current)
+    except StateMissing:
+        return BUTTON_STYLE, ""
+    if not status.calculated:
+        return APPLY_PENDING_STYLE, "Not calculated yet"
+    if status.pending:
+        return APPLY_PENDING_STYLE, f"Not applied: {', '.join(status.changes)}"
+    return BUTTON_STYLE, ""
+
+
+@app.callback(
+    Output("export-pending-modal", "is_open"),
+    Output("export-pending-target", "data"),
+    Output("export-pending-message", "children"),
+    Output("export-apply-button", "children"),
+    Output("export-drop-button", "style"),
+    Output("export-skip-button", "style"),
+    Output("export-session-request", "data"),
+    Output("export-colors-request", "data"),
+    Output("export-groups-request", "data"),
+    Output("global-alert-container", "children", allow_duplicate=True),
+    [Input(button, "n_clicks") for button in _EXPORT_TARGETS],
+    State("session", "data"),
+    [State(*component) for component in _APPLY_INPUTS],
+    prevent_initial_call=True,
+)
+@log_and_prevent_update("app.callbacks.export", fallback=(dash.no_update,) * 10)
+def request_export(
+    session_clicks: Optional[int],
+    colors_clicks: Optional[int],
+    groups_clicks: Optional[int],
+    session: Optional[dict],
+    analytes: Optional[List[str]],
+    locations: Optional[List[str]],
+    n_neighbors: Optional[int],
+    date_start: Optional[str],
+    date_end: Optional[str],
+) -> tuple:
+    """Pass a download request straight through, or open the popup first if the
+    results are out of date."""
+    target = _EXPORT_TARGETS[ctx.triggered_id]
+    no_modal = (False, None, *(dash.no_update,) * 4)
+    sid = _sid_of(session)
+    if sid is None:
+        return (*no_modal, *_export_requests(target), dash.no_update)
+    current = ApplyInputs.from_values(analytes, locations, n_neighbors, date_start, date_end)
+    try:
+        status = _pending_status(sid, current)
+        nothing_to_export = target == "groups" and not _store().get_session(sid)["meta_data"].get(
+            "custom_group_columns"
+        )
+    except StateMissing:
+        return (*no_modal, *(dash.no_update,) * 3, _expired_alert())
+    if not status.pending or nothing_to_export:
+        return (*no_modal, *_export_requests(target), dash.no_update)
+
+    changed = bool(status.changed_inputs)
+    hidden = {"display": "none"}
+    return (
+        True,
+        target,
+        f"The results don't reflect these changes: {', '.join(status.changes)}.",
+        "Apply changes and download" if changed else "Apply and download",
+        BUTTON_STYLE if changed else hidden,
+        hidden if changed else BUTTON_STYLE,
+        *(dash.no_update,) * 3,
+        dash.no_update,
+    )
+
+
+@app.callback(
+    Output("export-pending-modal", "is_open", allow_duplicate=True),
+    Output("export-session-request", "data", allow_duplicate=True),
+    Output("export-colors-request", "data", allow_duplicate=True),
+    Output("export-groups-request", "data", allow_duplicate=True),
+    Output("working-data", "data", allow_duplicate=True),
+    Output("session", "data", allow_duplicate=True),
+    Output("global-alert-container", "children", allow_duplicate=True),
+    [Output(*component, allow_duplicate=True) for component in _APPLY_INPUTS],
+    Input("export-drop-button", "n_clicks"),
+    Input("export-apply-button", "n_clicks"),
+    Input("export-skip-button", "n_clicks"),
+    Input("export-cancel-button", "n_clicks"),
+    State("export-pending-target", "data"),
+    State("session", "data"),
+    [State(*component) for component in _APPLY_INPUTS],
+    State("map-group-dropdown", "value"),
+    State("plot-group-dropdown-1", "value"),
+    State("plot-group-dropdown-2", "value"),
+    prevent_initial_call=True,
+)
+@log_and_surface_error("app.callbacks.export", error_output_index=6, fallback=(dash.no_update,) * 11)
+def resolve_export(
+    drop_clicks: Optional[int],
+    apply_clicks: Optional[int],
+    skip_clicks: Optional[int],
+    cancel_clicks: Optional[int],
+    target: Optional[str],
+    session: Optional[dict],
+    analytes: Optional[List[str]],
+    locations: Optional[List[str]],
+    n_neighbors: Optional[int],
+    date_start: Optional[str],
+    date_end: Optional[str],
+    map_group: Optional[str],
+    plot_group_1: Optional[str],
+    plot_group_2: Optional[str],
+) -> tuple:
+    """Act on the popup's choice, then request the download it was guarding."""
+    choice = ctx.triggered_id
+    sid = _sid_of(session)
+    keep = (dash.no_update,) * 3
+    keep_inputs = (dash.no_update,) * len(_APPLY_INPUTS)
+    if choice == "export-cancel-button" or sid is None or target is None:
+        return (False, *keep, dash.no_update, dash.no_update, dash.no_update, *keep_inputs)
+
+    working_token = session_token = dash.no_update
+    inputs = keep_inputs
+    if choice == "export-apply-button":
+        working_token, session_token, alert = process_working_data(
+            apply_clicks,
+            session,
+            analytes,
+            locations,
+            n_neighbors,
+            map_group,
+            plot_group_1,
+            plot_group_2,
+            date_start,
+            date_end,
+        )
+        if working_token is None:
+            if alert is dash.no_update:
+                alert = dbc.Alert(
+                    "Apply failed, so nothing was downloaded. Check the analytes, locations "
+                    "and number of neighbors.",
+                    color="danger",
+                    dismissable=True,
+                )
+            return (False, *keep, dash.no_update, dash.no_update, alert, *keep_inputs)
+    elif choice == "export-drop-button":
+        try:
+            store = _store()
+            applied = store.get_applied(sid)
+            bounds = _get_date_filter_bounds(sid, store.get_session(sid))
+        except StateMissing:
+            return (False, *keep, dash.no_update, dash.no_update, _expired_alert(), *keep_inputs)
+        if applied is not None:
+            inputs = (
+                applied["analytes"],
+                applied["locations"],
+                applied["n_neighbors"],
+                *(applied["date_range"] or bounds or (None, None)),
+            )
+    return (
+        False,
+        *_export_requests(target),
+        working_token,
+        session_token,
+        dash.no_update,
+        *inputs,
+    )
 
 
 # plotting callbacks

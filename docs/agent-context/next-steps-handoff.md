@@ -13,8 +13,7 @@ None started; confirm with the user before starting one. Current architecture is
    - `plotting_data` also holds upload defaults before the first Apply, and after a session load
      there are no results until Apply. Matching values alone don't mean "calculated".
    - A new custom group changes the dataset, so current results predate it.
-   - Ask first: should the popup block or only warn, and which exports does it cover (zip, the two
-     CSVs, save to Redis)?
+   - Popup will give options: [Drop changes and download][Apply changes and download][Cancel] 
 2. **Production Redis tuning.** `maxmemory 1gb` is a placeholder; size it from real parquet sizes and
    the uncapped provenance history (mostly sample IDs; one group on 7,700 samples was ~150 KB).
    AOF is instance-wide, so `wq:*` is logged; a separate no-AOF Redis service is the alternative.

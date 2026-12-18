@@ -14,6 +14,7 @@ Keys per ``sid``:
     dr:info   explained-variance list and fit settings, JSON
     provenance    history of upload/apply/custom-group events, JSON (see provenance.py)
     clustering    last KMeans run, held until the custom group is finalized or cancelled
+    applied       inputs and dataset hash the working data was calculated from, JSON
 
 Saved sessions are Redis-side ``COPY``s of ``df`` + ``meta`` + ``provenance`` to
 ``session:{user_id}:{name}:df|meta|provenance`` (working data is deliberately excluded and
@@ -61,6 +62,7 @@ _DR_NAMES = ("dr:pca", "dr:pmap", "dr:ldg", "dr:info")
 _SNAPSHOT_PARTS = ("df", "meta")
 _PROVENANCE = "provenance"  # optional in snapshots/bundles: older ones lack it
 _CLUSTERING = "clustering"
+_APPLIED = "applied"
 # Bump when the PCA/PaCMAP pipeline changes, so older cached results stop matching
 REDUCTION_CACHE_VERSION = 2
 BUNDLE_DF_NAME = "df.parquet"
@@ -194,7 +196,7 @@ class StateStore:
 
     def touch(self, sid: str) -> None:
         pipe = self.r.pipeline()
-        for name in ("df", _PROVENANCE, _CLUSTERING, *_DR_NAMES):
+        for name in ("df", _PROVENANCE, _CLUSTERING, _APPLIED, *_DR_NAMES):
             pipe.expire(self.key(sid, name), self.ttl)
         pipe.execute()
 
@@ -236,7 +238,14 @@ class StateStore:
         }
 
     def clear_working(self, sid: str) -> None:
-        self.delete(sid, *_DR_NAMES, _CLUSTERING)
+        self.delete(sid, *_DR_NAMES, _CLUSTERING, _APPLIED)
+
+    def put_applied(self, sid: str, record: Dict[str, Any]) -> None:
+        self.put_json(sid, _APPLIED, record)
+
+    def get_applied(self, sid: str) -> Optional[Dict[str, Any]]:
+        """None until Apply has run for the current dataset upload or load."""
+        return self.get_json(sid, _APPLIED) if self.exists(sid, _APPLIED) else None
 
     # ---- provenance ------------------------------------------------------
     def get_provenance(self, sid: str) -> Dict[str, Any]:
