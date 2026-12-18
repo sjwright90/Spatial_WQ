@@ -43,6 +43,7 @@ from src.state_store import (
     StateStore,
     RAW_TTL_SECONDS,
     get_state_store,
+    reduction_cache_key,
 )
 
 from pages.home import (
@@ -1082,27 +1083,46 @@ def process_working_data(
     date_filter_range = (
         [date_filter_start, date_filter_end] if date_filter_start and date_filter_end else None
     )
-    plot_components_pca, plot_components_pmap = process_dimension_reduction(
-        df_master,
-        col_loc_id,
-        cols_meta,
-        cols_numeric_simple,
-        cols_numeric_clr,
-        feature_selection,
-        loc_id_selection,
-        n_neighbors,
-        col_date=col_date,
-        date_range=date_filter_range,
+    # Analyte and location order don't affect the result, so sort them
+    cache_key = reduction_cache_key(
+        store.get_bytes(sid, "df"),
+        {
+            "col_loc_id": col_loc_id,
+            "col_date": col_date,
+            "cols_meta": cols_meta,
+            "cols_numeric_simple": cols_numeric_simple,
+            "cols_numeric_clr": cols_numeric_clr,
+            "features": sorted(feature_selection),
+            "loc_ids": sorted(map(str, loc_id_selection)),
+            "n_neighbors": n_neighbors,
+            "date_range": date_filter_range,
+        },
     )
-
-    store.put_working(
-        sid,
-        plot_components_pca[0],
-        plot_components_pca[1],
-        plot_components_pca[2],
-        plot_components_pmap,
-        col_date,
-    )
+    if store.restore_reduction(sid, cache_key):
+        logger.info("PCA/PaCMAP cache hit (%s)", cache_key[:12])
+    else:
+        logger.info("PCA/PaCMAP cache miss (%s); computing", cache_key[:12])
+        plot_components_pca, plot_components_pmap = process_dimension_reduction(
+            df_master,
+            col_loc_id,
+            cols_meta,
+            cols_numeric_simple,
+            cols_numeric_clr,
+            feature_selection,
+            loc_id_selection,
+            n_neighbors,
+            col_date=col_date,
+            date_range=date_filter_range,
+        )
+        store.put_working(
+            sid,
+            plot_components_pca[0],
+            plot_components_pca[1],
+            plot_components_pca[2],
+            plot_components_pmap,
+            col_date,
+        )
+        store.save_reduction(sid, cache_key)
     dct_plotting_data = {
         "feature_selection_dropdown_value": feature_selection,
         "loc_id_dropdown_value": loc_id_selection,

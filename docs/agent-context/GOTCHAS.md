@@ -31,8 +31,11 @@ are in [BUGS.md](BUGS.md).
 
 ## Known gaps
 
-- **No caching.** PCA/PaCMAP rerun on every Apply. `make_custom_cache_key_dimensionReduction` in
-  `cache_initialize.py` is unused; `generate_df_hash_version` in the same file is used.
+- **Reduction cache**: bump `REDUCTION_CACHE_VERSION` (`state_store.py`) when the PCA/PaCMAP
+  pipeline changes, or old results are served for up to 24 h after their last use. Add any new Apply input to
+  the key in `process_working_data`.
+- `make_custom_cache_key_dimensionReduction` in `cache_initialize.py` is unused;
+  `generate_df_hash_version` in the same file is used.
 - **"User ID" is an unauthenticated namespace.** Anyone entering the same ID sees those saved
   sessions. Check with the user before changing ID handling.
 - **Column mappings are not saved** (deliberate scope decision).

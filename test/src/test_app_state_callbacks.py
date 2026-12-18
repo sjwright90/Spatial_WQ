@@ -179,6 +179,70 @@ class TestServerSideFlow(unittest.TestCase):
         self.store.put_session(self.sid, doc)
         self.assertEqual(populate(1, selection, session_t, None)[2], [ids[1]])
 
+    def _count_reductions(self) -> list:
+        calls: list = []
+        original = self.app.process_dimension_reduction
+
+        def counting(*args, **kwargs):
+            calls.append(args)
+            return original(*args, **kwargs)
+
+        self.app.process_dimension_reduction = counting
+        self.addCleanup(setattr, self.app, "process_dimension_reduction", original)
+        return calls
+
+    def _apply_with(
+        self, session_t, sid=None, features=("Zn", "Cu", "Pb"), locs=10, n=5, dates=(None, None)
+    ):
+        loc_ids = [f"S{i}" for i in range(locs)]
+        with _fake_callback_context("apply-button.n_clicks"):
+            working, _, _ = self.app.process_working_data(
+                1, session_t, list(features), loc_ids, n, "Grp", "Grp", "Grp", *dates
+            )
+        self.assertIsNotNone(working)
+        return self.store.get_working(sid or self.sid)
+
+    def test_repeat_apply_reuses_cached_reduction(self):
+        _, session_t, *_ = self._upload_and_confirm()
+        calls = self._count_reductions()
+        first = self._apply_with(session_t)
+        self.store.clear_working(self.sid)
+        again = self._apply_with(session_t, features=("Pb", "Zn", "Cu"))
+        self.assertEqual(len(calls), 1)
+        for name in ("df_plot_pca", "ldg_df", "df_plot_pmap"):
+            self.assertTrue(first[name].equals(again[name]), name)
+        self.assertEqual(first["expl_var"], again["expl_var"])
+
+    def test_each_changed_input_recomputes(self):
+        _, session_t, *_ = self._upload_and_confirm()
+        calls = self._count_reductions()
+        self._apply_with(session_t)
+        self._apply_with(session_t, features=("Zn", "Cu"))
+        self._apply_with(session_t, locs=9)
+        self._apply_with(session_t, n=6)
+        self._apply_with(session_t, dates=("2020-01-01", "2020-10-31"))
+        ids = self.store.get_df_master(self.sid)["ENTITY_ID"].tolist()
+        session_t = self.app.finalize_custom_group(1, "Mine", {"Low": ids[:10]}, session_t)[0]
+        self.assertIn("Mine", self._apply_with(session_t)["df_plot_pca"].columns)
+        self.assertEqual(len(calls), 6)
+
+    def test_partly_evicted_cache_entry_recomputes(self):
+        _, session_t, *_ = self._upload_and_confirm()
+        calls = self._count_reductions()
+        self._apply_with(session_t)
+        del self.store.r.data[next(k for k in self.store.r.data if k.startswith("wq:cache:"))]
+        self._apply_with(session_t)
+        self.assertEqual(len(calls), 2)
+
+    def test_second_page_hits_the_shared_cache(self):
+        _, session_t, *_ = self._upload_and_confirm()
+        calls = self._count_reductions()
+        self._apply_with(session_t)
+        self.sid = "sid-second"
+        _, session_t, *_ = self._upload_and_confirm()
+        self._apply_with(session_t)
+        self.assertEqual(len(calls), 1)
+
     def test_color_override_apply_updates_server_session(self):
         meta_t, session_t, *_ = self._upload_and_confirm()
         new_session_t, overrides, closed = self.app.apply_color_overrides(

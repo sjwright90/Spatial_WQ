@@ -54,6 +54,7 @@ test/src/                 one test file per module; test_app_state_callbacks.py 
 | `dcc.Store` `sid` | uuid per page load (`app.layout` is a callable) |
 | `session`, `meta-data`, `working-data` | `{sid, ver}` tokens only; a new `ver` re-fires dependents |
 | Redis db 1, `wq:{sid}:*` | `raw` (15 min), `df` (parquet), `meta` (session doc), `dr:pca/pmap/ldg/info`; 24 h sliding TTL |
+| Redis db 1, `wq:cache:{hash}:dr:*` | PCA/PaCMAP results shared across tabs and users; 24 h sliding TTL |
 | Redis db 0, `session:{user}:{name}:df\|meta` | saved snapshots, 1 week |
 | Browser only | `raw-upload-store`, `custom-color-overrides`, `custom-group-draft`, `plot-selection-store`, `map-relayout-store`, `side_click`, `date-filter-bounds-store` |
 
@@ -89,8 +90,9 @@ Design decisions:
 1. `process_working_data` reads the Apply-time inputs (analytes, locations, neighbours, date
    filter) and calls `process_dimension_reduction`: subset by date, location and analyte, CLR
    transform and scale, then PCA and PaCMAP (seed 42).
-2. Results go to `wq:{sid}:dr:*` and the inputs to `plotting_data`. Nothing is cached, so every
-   Apply recomputes.
+2. Results go to `wq:{sid}:dr:*` and the inputs to `plotting_data`. They are also cached under a
+   hash of the stored dataset, inputs and library versions (`reduction_cache_key`), so a repeat
+   Apply skips the computation.
 3. `plot_data` rebuilds both biplots through `DataPlotter` when working data, map selection,
    group dropdowns, year slider, colour overrides or PCA axes change.
 
@@ -133,4 +135,3 @@ The panel collects categories in `custom-group-draft`, filled one of three ways:
 
 - There is no user identity: "user ID" is free text, so anyone entering it sees those sessions.
 - Should column mappings be reusable across uploads?
-- Should PCA/PaCMAP results be cached? See [next-steps-handoff.md](next-steps-handoff.md).
