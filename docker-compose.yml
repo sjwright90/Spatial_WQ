@@ -28,7 +28,7 @@ services:
     networks:
       - webnet
   nginx:
-    image: nginx:1.27-alpine
+    image: nginx:1.30.7-alpine
     restart: unless-stopped
     container_name: nginx_proxy
     environment:
