@@ -37,16 +37,23 @@ Optional on a 2 GB droplet: add 1–2 GB swap (PaCMAP/numba spikes).
 
 ## 3. Updating to a new version
 
+Before pushing over `latest`, give the image the droplet is running its own tag, so you can roll
+back. Then, on the droplet:
+
 ```bash
+git pull                                      # compose and nginx config change too
 # edit APP_TAG in .env (or leave `latest`)
-docker compose pull app && docker compose up -d app
+docker compose pull && docker compose up -d   # whole stack, not only `app`
 ```
+
+Resizing the droplet: it must be powered off. Resize CPU and RAM only if you may want to size
+back down; a disk resize can't be undone.
 
 ## 4. Data
 
 - Working state: `wq:{sid}:raw|df|meta|dr:*|provenance|clustering|applied` in Redis **db 1**
-  (24h sliding TTL, 15 min for `raw`; parquet/JSON), plus the shared PCA/PaCMAP cache
-  `wq:cache:*`.
+  (24h sliding TTL, 15 min for `raw`; parquet/JSON), plus the shared PCA/PaCMAP caches
+  `wq:cache:*` and `wq:pmapcache:*`.
 - Saved sessions: `session:{user}:{name}:df|meta|provenance` in **db 0**, **1-week TTL**. Old
   `session:{user}` hash saves from earlier versions are not readable.
 - Redis runs with AOF (`redis-data` volume), `--maxmemory 1gb` and `volatile-lru`

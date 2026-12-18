@@ -23,6 +23,12 @@ None started; confirm with the user before starting one. Current architecture is
 
 ## Where things stand
 
+- **Production update still to do** (user's task). The droplet runs an older version. Plan: bigger
+  droplet (4 GB suggested, an unmeasured estimate), follow `docs/DEPLOY.md` §3, watch
+  `docker stats` during an Apply on the largest file, then set Redis `maxmemory` to match.
+- **Scale to zero is shelved** by the user for now.
+- **Dependencies are unpinned** (`>=` in `app/pyproject.toml`), so each image build may pick up new
+  library versions. Pinning from a tested build was suggested; not yet decided.
 - **Pending-change cues are merged** (`app/src/pending.py`, see the codebase map). The user's
   smoke test passed. "Store session" is deliberately not guarded. Applying a colour override or
   creating a custom group still resets unapplied dropdown edits (older behaviour).
