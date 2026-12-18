@@ -57,6 +57,7 @@ test/src/                 one test file per module; test_app_state_callbacks.py 
 | `session`, `meta-data`, `working-data` | `{sid, ver}` tokens only; a new `ver` re-fires dependents |
 | Redis db 1, `wq:{sid}:*` | `raw` (15 min), `df` (parquet), `meta` (session doc), `dr:pca/pmap/ldg/info`, `provenance`, `clustering`, `applied`; 24 h sliding TTL |
 | Redis db 1, `wq:cache:{hash}:dr:*` | PCA/PaCMAP results shared across tabs and users; 24 h sliding TTL |
+| Redis db 1, `wq:pmapcache:{hash}` | PaCMAP coordinates keyed on the numeric input; same sharing and TTL |
 | Redis db 0, `session:{user}:{name}:df\|meta\|provenance` | saved snapshots, 1 week |
 | Browser only | `raw-upload-store`, `custom-color-overrides`, `custom-group-draft`, `plot-selection-store`, `map-relayout-store`, `side_click`, `date-filter-bounds-store`, `export-pending-target`, `export-*-request` |
 
@@ -94,9 +95,12 @@ Design decisions:
    transform and scale, then PCA and PaCMAP (seed 42).
 2. Results go to `wq:{sid}:dr:*` and the inputs to `plotting_data`. They are also cached under a
    hash of the stored dataset, inputs and library versions (`reduction_cache_key`), so a repeat
-   Apply skips the computation.
-3. `plot_data` rebuilds both biplots through `DataPlotter` when working data, map selection,
-   group dropdowns, year slider, colour overrides or PCA axes change.
+   Apply skips the computation. On a miss, `run_pmap` still reuses earlier PaCMAP coordinates if
+   the scaled matrix, analytes and neighbours are unchanged (`wq:pmapcache:{hash}`), e.g. after a
+   new custom group.
+3. `plot_pca_biplot` and `plot_pmap_biplot` rebuild the biplots through `DataPlotter` when working
+   data, map selection, group dropdowns, year slider or colour overrides change. PCA axis changes
+   rebuild PCA only.
 
 **Pending changes**: Apply records its inputs and the dataset hash in `wq:{sid}:applied`, which a
 new upload or session load deletes. `highlight_apply_button` colours Apply when there is no record
@@ -119,7 +123,7 @@ The panel collects categories in `custom-group-draft`, filled one of three ways:
 
 - manual choice of sample IDs
 - "Create group from selection": the latest PCA or PaCMAP lasso only, tracked by
-  `track_plot_selection` (any biplot redraw clears it; map selections are ignored)
+  `track_plot_selection` (redrawing the selected biplot clears it; map selections are ignored)
 - "Run Clustering": KMeans on CLR values or PCA scores of the last-applied inputs; replaces the
   draft
 

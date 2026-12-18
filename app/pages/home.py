@@ -657,7 +657,7 @@ def create_page_map():
             ),  # {columns} for the pending upload; the CSV itself is staged in Redis
             dcc.Store(
                 id="custom-color-overrides", storage_type="memory"
-            ),  # mirrors session["custom_color_overrides"], cheap Input for update_map/plot_data
+            ),  # mirrors session["custom_color_overrides"], cheap Input for update_map/biplots
             dcc.Store(
                 id="custom-group-draft", storage_type="memory"
             ),  # {category_value: [entity_id, ...]} while custom-group-modal is open
