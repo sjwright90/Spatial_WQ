@@ -11,12 +11,14 @@ Keys per ``sid``:
     dr:pca    PCA scores frame, parquet
     dr:pmap   PaCMAP frame, parquet
     dr:ldg    PCA loadings frame, parquet
-    dr:info   explained-variance list, JSON
+    dr:info   explained-variance list and fit settings, JSON
+    provenance    history of upload/apply/custom-group events, JSON (see provenance.py)
+    clustering    last KMeans run, held until the custom group is finalized or cancelled
 
-Saved sessions are Redis-side ``COPY``s of ``df`` + ``meta`` to
-``session:{user_id}:{name}:df|meta`` (working data is deliberately excluded and
+Saved sessions are Redis-side ``COPY``s of ``df`` + ``meta`` + ``provenance`` to
+``session:{user_id}:{name}:df|meta|provenance`` (working data is deliberately excluded and
 recomputed on Apply). A downloadable bundle is a zip of ``df.parquet`` +
-``meta.json``.
+``meta.json`` + ``provenance.json``.
 
 Uses its own *binary* client - ``session_manager``'s pool is
 ``decode_responses=True``, which corrupts parquet bytes.
@@ -29,13 +31,19 @@ import os
 import re
 import uuid
 import zipfile
-from importlib.metadata import version
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
 import redis
 
 from .logging_config import get_logger
+from .provenance import (
+    ProvenanceEvent,
+    dataset_hash,
+    environment_info,
+    library_versions,
+    new_history,
+)
 
 logger = get_logger(__name__)
 
@@ -50,11 +58,13 @@ SNAPSHOT_TTL_SECONDS = 7 * 24 * 3600
 
 _DR_NAMES = ("dr:pca", "dr:pmap", "dr:ldg", "dr:info")
 _SNAPSHOT_PARTS = ("df", "meta")
+_PROVENANCE = "provenance"  # optional in snapshots/bundles: older ones lack it
+_CLUSTERING = "clustering"
 # Bump when the PCA/PaCMAP pipeline changes, so older cached results stop matching
-REDUCTION_CACHE_VERSION = 1
-_REDUCTION_LIBS = ("numpy", "pandas", "scikit-learn", "pacmap", "numba")
+REDUCTION_CACHE_VERSION = 2
 BUNDLE_DF_NAME = "df.parquet"
 BUNDLE_META_NAME = "meta.json"
+BUNDLE_PROVENANCE_NAME = "provenance.json"
 
 
 class StateMissing(KeyError):
@@ -88,7 +98,7 @@ def reduction_cache_key(df_bytes: bytes, params: Dict[str, Any]) -> str:
     dataset, the Apply `params`, library versions and the cache version."""
     meta = {
         "cache_version": REDUCTION_CACHE_VERSION,
-        "libs": {lib: version(lib) for lib in _REDUCTION_LIBS},
+        "libs": library_versions(),
         "params": params,
     }
     digest = hashlib.sha256(df_bytes)
@@ -183,7 +193,7 @@ class StateStore:
 
     def touch(self, sid: str) -> None:
         pipe = self.r.pipeline()
-        for name in ("df", *_DR_NAMES):
+        for name in ("df", _PROVENANCE, _CLUSTERING, *_DR_NAMES):
             pipe.expire(self.key(sid, name), self.ttl)
         pipe.execute()
 
@@ -202,11 +212,17 @@ class StateStore:
         expl_var: List[float],
         df_plot_pmap: pd.DataFrame,
         col_datetime: Optional[str],
+        fit_info: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.put_df(sid, "dr:pca", df_plot_pca, col_datetime)
         self.put_df(sid, "dr:pmap", df_plot_pmap, col_datetime)
         self.put_df(sid, "dr:ldg", ldg_df)
-        self.put_json(sid, "dr:info", {"expl_var": list(map(float, expl_var))})
+        info = {"expl_var": list(map(float, expl_var)), "fit_info": fit_info or {}}
+        self.put_json(sid, "dr:info", info)
+
+    def get_fit_info(self, sid: str) -> Dict[str, Any]:
+        """Fit settings of the current working data (cached along with it)."""
+        return self.get_json(sid, "dr:info").get("fit_info", {})
 
     def get_working(self, sid: str) -> Dict[str, Any]:
         """`{df_plot_pca, ldg_df, expl_var, df_plot_pmap}`, the frame-valued
@@ -219,7 +235,40 @@ class StateStore:
         }
 
     def clear_working(self, sid: str) -> None:
-        self.delete(sid, *_DR_NAMES)
+        self.delete(sid, *_DR_NAMES, _CLUSTERING)
+
+    # ---- provenance ------------------------------------------------------
+    def get_provenance(self, sid: str) -> Dict[str, Any]:
+        """`{schema_version, events}`; empty if nothing has been recorded."""
+        if not self.exists(sid, _PROVENANCE):
+            return new_history()
+        return self.get_json(sid, _PROVENANCE)
+
+    def append_provenance(self, sid: str, event_type: str, details: Dict[str, Any]) -> None:
+        """Add an event, stamped with the time, environment and current dataset hash."""
+        event = ProvenanceEvent(
+            type=event_type,
+            environment={**environment_info(), "pipeline_version": REDUCTION_CACHE_VERSION},
+            dataset_sha256=dataset_hash(self.get_bytes(sid, "df")),
+            details=details,
+        )
+        history = self.get_provenance(sid)
+        history["events"].append(event.to_dict())
+        self.put_json(sid, _PROVENANCE, history)
+        logger.info("Recorded provenance event '%s'", event_type)
+
+    def clear_provenance(self, sid: str) -> None:
+        self.delete(sid, _PROVENANCE)
+
+    # ---- pending KMeans run ----------------------------------------------
+    def put_clustering(self, sid: str, record: Dict[str, Any]) -> None:
+        self.put_json(sid, _CLUSTERING, record)
+
+    def get_clustering(self, sid: str) -> Optional[Dict[str, Any]]:
+        return self.get_json(sid, _CLUSTERING) if self.exists(sid, _CLUSTERING) else None
+
+    def clear_clustering(self, sid: str) -> None:
+        self.delete(sid, _CLUSTERING)
 
     # ---- dimension-reduction cache (content-addressed, shared by all sids)
     @staticmethod
@@ -249,7 +298,7 @@ class StateStore:
         return f"session:{user_id}:{name}:{part}"
 
     def save_snapshot(self, sid: str, user_id: str, name: str) -> None:
-        """COPY this sid's df + meta to persistent keys (1-week TTL)."""
+        """COPY this sid's df, meta and provenance to persistent keys (1-week TTL)."""
         for part in _SNAPSHOT_PARTS:
             if not self.r.exists(self.key(sid, part)):
                 raise StateMissing(f"'{part}' is missing for this session - nothing to save")
@@ -257,6 +306,13 @@ class StateStore:
             src, dst = self.key(sid, part), self._snap_key(user_id, name, part)
             self.r.copy(src, dst, destination_db=PERSIST_DB, replace=True)
             self.r_persist.expire(dst, SNAPSHOT_TTL_SECONDS)
+        dst = self._snap_key(user_id, name, _PROVENANCE)
+        if self.exists(sid, _PROVENANCE):
+            src = self.key(sid, _PROVENANCE)
+            self.r.copy(src, dst, destination_db=PERSIST_DB, replace=True)
+            self.r_persist.expire(dst, SNAPSHOT_TTL_SECONDS)
+        else:
+            self.r_persist.delete(dst)
 
     def list_snapshots(self, user_id: str) -> List[str]:
         prefix, suffix = f"session:{user_id}:", ":meta"
@@ -278,33 +334,53 @@ class StateStore:
             src, dst = self._snap_key(user_id, name, part), self.key(sid, part)
             self.r_persist.copy(src, dst, destination_db=STATE_DB, replace=True)
             self.r.expire(dst, self.ttl)
+        self.clear_provenance(sid)
+        src = self._snap_key(user_id, name, _PROVENANCE)
+        if self.r_persist.exists(src):
+            dst = self.key(sid, _PROVENANCE)
+            self.r_persist.copy(src, dst, destination_db=STATE_DB, replace=True)
+            self.r.expire(dst, self.ttl)
         self.clear_working(sid)
         return True
 
     # ---- downloadable bundle (zip) ---------------------------------------
     def export_bundle(self, sid: str) -> bytes:
-        """Zip of df.parquet + meta.json. Working data is excluded."""
+        """Zip of df.parquet, meta.json and provenance.json (no working data)."""
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:  # parquet is already compressed
             zf.writestr(BUNDLE_DF_NAME, self.get_bytes(sid, "df"))
             zf.writestr(BUNDLE_META_NAME, self.get_bytes(sid, "meta"))
+            history = json.dumps(self.get_provenance(sid), indent=2)
+            zf.writestr(BUNDLE_PROVENANCE_NAME, history)
         return buf.getvalue()
 
     def import_bundle(self, sid: str, data: bytes) -> None:
         """Unpack an export_bundle zip into `sid`'s working keys. Validates
-        both members parse before writing anything."""
+        the members parse before writing anything."""
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
             names = set(zf.namelist())
             if not {BUNDLE_DF_NAME, BUNDLE_META_NAME} <= names:
                 raise ValueError(f"Bundle must contain {BUNDLE_DF_NAME} and {BUNDLE_META_NAME}")
             df_bytes = zf.read(BUNDLE_DF_NAME)
             meta_bytes = zf.read(BUNDLE_META_NAME)
+            history = (
+                json.loads(zf.read(BUNDLE_PROVENANCE_NAME))
+                if BUNDLE_PROVENANCE_NAME in names
+                else None
+            )
+        if history is not None and not (
+            isinstance(history, dict) and isinstance(history.get("events"), list)
+        ):
+            raise ValueError(f"{BUNDLE_PROVENANCE_NAME} is not a valid history")
         _from_parquet_bytes(df_bytes)
         doc = json.loads(meta_bytes)
         if "meta_data" not in doc or "plotting_data" not in doc:
             raise ValueError(f"{BUNDLE_META_NAME} is not a valid session document")
         self.put_bytes(sid, "df", df_bytes)
         self.put_bytes(sid, "meta", meta_bytes)
+        self.clear_provenance(sid)
+        if history is not None:
+            self.put_json(sid, _PROVENANCE, history)
         self.clear_working(sid)
 
 

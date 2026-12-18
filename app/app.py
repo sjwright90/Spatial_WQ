@@ -1,6 +1,7 @@
 # %%
 import base64
 import io
+from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import dash
@@ -32,6 +33,7 @@ from src.callbacks import callback_prevent_initial_output
 from src.logging_config import configure_logging, get_logger
 from src.error_handling import log_and_prevent_update, log_and_surface_error
 from src.store_utils import load_store, dump_store
+from src.provenance import METHOD_MANUAL, category_methods, dataset_hash
 
 from src.session_manager import (  # noqa: F401 - legacy hash-based helpers, no longer used by callbacks
     save_to_redis,
@@ -322,6 +324,15 @@ def confirm_mapping(
     store.put_session(sid, session_doc)
     store.clear_working(sid)  # new upload invalidates any previous PCA/PaCMAP result
     store.delete(sid, "raw")
+    store.clear_provenance(sid)
+    store.append_provenance(
+        sid,
+        "upload",
+        {
+            "column_mapping": asdict(mapping),
+            "upload_data_hash": session_doc["data_hash"]["data_hash"],
+        },
+    )
     session_token, meta_token = _tokens(sid)
 
     if data_preprocessor.validation.warnings:
@@ -474,7 +485,7 @@ def save_session_data_to_redis(
 )
 @log_and_prevent_update("app.callbacks.redis")
 def download_session_as_json(n_clicks: Optional[int], session: Optional[dict]) -> Any:
-    """Offer the current session (df + meta, no PCA/PaCMAP results) as a .zip."""
+    """Offer the current session (df, meta, provenance; no PCA/PaCMAP results) as a .zip."""
     sid = _sid_of(session)
     if sid is None:
         return dash.no_update
@@ -1098,10 +1109,12 @@ def process_working_data(
             "date_range": date_filter_range,
         },
     )
-    if store.restore_reduction(sid, cache_key):
+    cache_hit = store.restore_reduction(sid, cache_key)
+    if cache_hit:
         logger.info("PCA/PaCMAP cache hit (%s)", cache_key[:12])
     else:
         logger.info("PCA/PaCMAP cache miss (%s); computing", cache_key[:12])
+        fit_info: dict = {}
         plot_components_pca, plot_components_pmap = process_dimension_reduction(
             df_master,
             col_loc_id,
@@ -1113,6 +1126,7 @@ def process_working_data(
             n_neighbors,
             col_date=col_date,
             date_range=date_filter_range,
+            fit_info=fit_info,
         )
         store.put_working(
             sid,
@@ -1121,6 +1135,7 @@ def process_working_data(
             plot_components_pca[2],
             plot_components_pmap,
             col_date,
+            fit_info,
         )
         store.save_reduction(sid, cache_key)
     dct_plotting_data = {
@@ -1134,6 +1149,18 @@ def process_working_data(
     }
     session_doc["plotting_data"].update(dct_plotting_data)
     store.put_session(sid, session_doc)
+    store.append_provenance(
+        sid,
+        "apply",
+        {
+            "analytes": feature_selection,
+            "locations": loc_id_selection,
+            "date_filter": date_filter_range,
+            "n_neighbors": n_neighbors,
+            "cache_hit": cache_hit,
+            "fit": store.get_fit_info(sid),
+        },
+    )
     return StateStore.new_token(sid), StateStore.new_token(sid), dash.no_update
 
 
@@ -1457,11 +1484,29 @@ def finalize_custom_group(
     store = _store()
     session_doc = store.get_session(sid)
     df_master = store.get_df_master(sid)
+    hash_before = dataset_hash(store.get_bytes(sid, "df"))
     session_doc, df_master = SessionManager.add_custom_group_frame(
         session_doc, df_master, new_col_name.strip(), draft
     )
     store.put_df_master(sid, df_master, session_doc["meta_data"]["cols_key_meta"]["date"])
     store.put_session(sid, session_doc)
+    clustering = store.get_clustering(sid)
+    methods = category_methods(draft, clustering and clustering["assignments"])
+    used_kmeans = any(method != METHOD_MANUAL for method in methods.values())
+    store.append_provenance(
+        sid,
+        "custom_group",
+        {
+            "name": new_col_name.strip(),
+            "categories": [
+                {"name": name, "method": methods[name], "members": members}
+                for name, members in draft.items()
+            ],
+            "kmeans_run": clustering if used_kmeans else None,
+            "dataset_sha256_before": hash_before,
+        },
+    )
+    store.clear_clustering(sid)
     session_token, meta_token = _tokens(sid)
     alert = dbc.Alert(
         f"✅ Custom group '{new_col_name}' created. Click 'Apply' to include it in "
@@ -1528,6 +1573,7 @@ def run_clustering_into_draft(
     loc_id_selection = plotting_data.get("loc_id_dropdown_value") or []
     date_filter_range = plotting_data.get("date_filter_range_dropdown_value")
 
+    fit_info: dict = {}
     df_clusters = process_clustering(
         df_master,
         cols_key_meta["loc_id"],
@@ -1540,11 +1586,25 @@ def run_clustering_into_draft(
         n_clusters,
         col_date=date_col,
         date_range=date_filter_range,
+        fit_info=fit_info,
     )
     assignments = {
         f"Cluster {label}": group[entity_id_col].tolist()
         for label, group in df_clusters.groupby("cluster")
     }
+    store.put_clustering(
+        sid,
+        {
+            "analytes": feature_selection,
+            "locations": loc_id_selection,
+            "date_filter": date_filter_range,
+            "feature_space": feature_space,
+            "n_clusters": n_clusters,
+            "dataset_sha256": dataset_hash(store.get_bytes(sid, "df")),
+            "fit": fit_info,
+            "assignments": assignments,
+        },
+    )
 
     # Entity dropdown for any further manual adjustment in this same modal
     # session should also only offer Filter-included entities.
@@ -1567,11 +1627,16 @@ def run_clustering_into_draft(
     Output("custom-group-modal", "is_open", allow_duplicate=True),
     Output("custom-group-draft", "data", allow_duplicate=True),
     Input("custom-group-cancel-button", "n_clicks"),
+    State("sid", "data"),
     prevent_initial_call=True,
 )
 @log_and_prevent_update("app.callbacks.custom_group", fallback=(dash.no_update,) * 2)
-def cancel_custom_group_modal(n_clicks: Optional[int]) -> Tuple[bool, dict]:
+def cancel_custom_group_modal(
+    n_clicks: Optional[int], sid: Optional[str] = None
+) -> Tuple[bool, dict]:
     """Close the custom-group modal and discard its in-progress draft."""
+    if sid is not None:
+        _store().clear_clustering(sid)
     return False, {}
 
 

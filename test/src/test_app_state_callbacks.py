@@ -3,12 +3,15 @@ in-memory fake Redis: upload -> confirm -> apply -> plot, custom group,
 save/load, zip download/upload, and expiry."""
 
 import base64
+import io
 import json
 import unittest
+import zipfile
 
 import dash
 import numpy as np
 
+from app.src.provenance import dataset_hash
 from test.src.test_app_callbacks import _import_app_entrypoint, _fake_callback_context
 from test.src.test_state_store import make_store
 
@@ -290,6 +293,80 @@ class TestServerSideFlow(unittest.TestCase):
         self.assertEqual(json.loads(overrides), {"Grp": {"A": "#123456"}})
         self.assertEqual(new_session_t["sid"], other)
         self.assertEqual(len(self.store.get_df_master(other)), 30)
+
+    def _events(self, sid=None) -> list:
+        return self.store.get_provenance(sid or self.sid)["events"]
+
+    def test_provenance_records_upload_apply_and_custom_group(self):
+        meta_t, session_t, *_ = self._upload_and_confirm()
+        self._apply(meta_t, session_t)
+        _, session_t, _ = self._apply(meta_t, session_t)
+        out = self.app.run_clustering_into_draft(1, "pca", 3, session_t)
+        clusters = out[3]
+        first, second, third = clusters
+        draft = {
+            "Renamed": clusters[first],
+            second: clusters[second][:-1],
+            "Hand": clusters[third][:1] + clusters[second][-1:],
+        }
+        self.app.finalize_custom_group(1, "Mine", draft, session_t)
+
+        upload, miss, hit, group = self._events()
+        self.assertEqual([upload["type"], miss["type"]], ["upload", "apply"])
+        self.assertEqual(upload["column_mapping"]["numeric_clr"], ["Zn"])
+        self.assertEqual([miss["cache_hit"], hit["cache_hit"]], [False, True])
+        self.assertEqual(miss["fit"], hit["fit"])
+        self.assertEqual(miss["fit"]["n_samples"], 30)
+        self.assertEqual(miss["fit"]["pacmap"]["resolved"]["n_neighbors"], 5)
+        self.assertIn("svd_solver", miss["fit"]["pca"]["params"])
+        self.assertIn("numpy", miss["environment"]["libs"])
+        self.assertEqual(
+            [c["method"] for c in group["categories"]], ["kmeans", "kmeans_edited", "manual"]
+        )
+        self.assertEqual(group["kmeans_run"]["fit"]["kmeans"]["params"]["n_clusters"], 3)
+        self.assertEqual(group["dataset_sha256_before"], miss["dataset_sha256"])
+        self.assertEqual(
+            group["dataset_sha256"], dataset_hash(self.store.get_bytes(self.sid, "df"))
+        )
+        self.assertIsNone(self.store.get_clustering(self.sid))
+
+    def test_cancel_discards_the_kmeans_run(self):
+        meta_t, session_t, *_ = self._upload_and_confirm()
+        _, session_t, _ = self._apply(meta_t, session_t)
+        self.app.run_clustering_into_draft(1, "clr", 2, session_t)
+        self.assertIsNotNone(self.store.get_clustering(self.sid))
+        self.app.cancel_custom_group_modal(1, self.sid)
+        self.assertIsNone(self.store.get_clustering(self.sid))
+
+    def test_provenance_survives_zip_and_snapshot_and_resets_on_upload(self):
+        meta_t, session_t, *_ = self._upload_and_confirm()
+        _, session_t, _ = self._apply(meta_t, session_t)
+        events = self._events()
+        bundle = self.store.export_bundle(self.sid)
+        self.store.import_bundle("sid-zip", bundle)
+        self.assertEqual(self._events("sid-zip"), events)
+        self.app.save_session_data_to_redis(1, session_t, "alice", "run1", self.sid)
+        self.app.load_session_data(1, "alice", "run1", "sid-snap")
+        self.assertEqual(self._events("sid-snap"), events)
+        self._upload_and_confirm()
+        self.assertEqual([e["type"] for e in self._events()], ["upload"])
+
+    def test_bundle_and_snapshot_without_history_load_and_clear_it(self):
+        _, session_t, *_ = self._upload_and_confirm()
+        old = io.BytesIO()
+        with zipfile.ZipFile(old, "w") as zf:
+            zf.writestr("df.parquet", self.store.get_bytes(self.sid, "df"))
+            zf.writestr("meta.json", self.store.get_bytes(self.sid, "meta"))
+        self.store.clear_provenance(self.sid)
+        self.app.save_session_data_to_redis(1, session_t, "alice", "old", self.sid)
+
+        for load in (
+            lambda: self.store.import_bundle(self.sid, old.getvalue()),
+            lambda: self.assertTrue(self.store.load_snapshot(self.sid, "alice", "old")),
+        ):
+            self.store.append_provenance(self.sid, "apply", {})
+            load()
+            self.assertEqual(self._events(), [])
 
     def test_bad_bundle_surfaces_alert_without_touching_state(self):
         out = self.app.upload_session_bundle(

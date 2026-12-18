@@ -1,3 +1,5 @@
+from typing import Optional
+
 import numpy as np
 from sklearn.preprocessing import StandardScaler
 from pandas import DataFrame
@@ -52,7 +54,9 @@ def clr_transform(X: np.ndarray) -> np.ndarray:
     return Y
 
 
-def clr_transform_scale(df: DataFrame, cols_numeric_all, cols_numeric_clr) -> DataFrame:
+def clr_transform_scale(
+    df: DataFrame, cols_numeric_all, cols_numeric_clr, fit_info: Optional[dict] = None
+) -> DataFrame:
     """
     Centred Log Ratio transformation.
 
@@ -67,11 +71,23 @@ def clr_transform_scale(df: DataFrame, cols_numeric_all, cols_numeric_clr) -> Da
     cols_numeric_clr : list
         Columns to transform with CLR before StandardScaler
 
+    fit_info : dict, optional
+        Filled with the transform settings, for provenance.
+
     Returns
     -----
     DataFrame
         Transformed data.
     """
     df[cols_numeric_clr] = clr_transform(df[cols_numeric_clr].values)
-    df[cols_numeric_all] = StandardScaler().fit_transform(df[cols_numeric_all].values)
+    scaler = StandardScaler()
+    df[cols_numeric_all] = scaler.fit_transform(df[cols_numeric_all].values)
+    if fit_info is not None:
+        fit_info["n_samples"] = len(df)
+        fit_info["analytes"] = list(cols_numeric_all)
+        fit_info["clr"] = {
+            "columns": list(cols_numeric_clr),
+            "method": "closure to row sum, natural log, minus row mean of logs",
+        }
+        fit_info["standard_scaler"] = scaler.get_params()
     return df

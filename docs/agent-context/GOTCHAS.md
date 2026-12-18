@@ -34,6 +34,9 @@ are in [BUGS.md](BUGS.md).
 - **Reduction cache**: bump `REDUCTION_CACHE_VERSION` (`state_store.py`) when the PCA/PaCMAP
   pipeline changes, or old results are served for up to 24 h after their last use. Add any new Apply input to
   the key in `process_working_data`.
+- **Provenance** (`provenance.py`) reads fit settings from the optional `fit_info` dict. A new
+  estimator or transform step must write into it. Every `fit_info` value of an Apply is cached in
+  `dr:info`, so changing what is recorded also needs a `REDUCTION_CACHE_VERSION` bump.
 - `make_custom_cache_key_dimensionReduction` in `cache_initialize.py` is unused;
   `generate_df_hash_version` in the same file is used.
 - **"User ID" is an unauthenticated namespace.** Anyone entering the same ID sees those saved
