@@ -2,7 +2,7 @@ from pandas import DataFrame
 from sklearn.decomposition import PCA
 import pacmap
 
-from typing import Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 from .data_process import (
     make_df_for_biplot,
@@ -77,6 +77,7 @@ def run_pmap(
     analytes: list,
     n_neighbors: int = 15,
     fit_info: Optional[dict] = None,
+    embedding_cache: Optional[Any] = None,
 ):
     """
     Run PacMAP on a dataframe.
@@ -93,21 +94,35 @@ def run_pmap(
         Number of neighbors for PacMAP.
     fit_info : dict, optional
         Filled with the PaCMAP settings, for provenance.
+    embedding_cache : object, optional
+        Has `load_embedding`/`save_embedding` (see `StateStore`). PaCMAP is
+        skipped when the numeric input was embedded before.
 
     Returns
     -----
     df_pmap
         Dataframe for plotting biplot.
     """
-    pmap = pacmap.PaCMAP(n_neighbors=n_neighbors, random_state=42)
-    pmap_trns = pmap.fit_transform(df[analytes])
-    if fit_info is not None:
+    cached = None
+    if embedding_cache is not None:
+        matrix = df[analytes].to_numpy()
+        cached = embedding_cache.load_embedding(matrix, analytes, n_neighbors)
+    if cached is not None:
+        logger.info("Reusing PaCMAP coordinates: numeric input unchanged")
+        pmap_trns, fit = cached
+    else:
+        pmap = pacmap.PaCMAP(n_neighbors=n_neighbors, random_state=42)
+        pmap_trns = pmap.fit_transform(df[analytes])
         resolved = ("n_neighbors", "n_MN", "n_FP", "num_iters", "lr", "distance", "pca_solution")
-        fit_info["pacmap"] = {
+        fit = {
             "params": {k: v for k, v in pmap.get_params().items() if not k.startswith("pair_")},
             "resolved": {name: getattr(pmap, name, None) for name in resolved},
             "init": "pca (library default)",
         }
+        if embedding_cache is not None:
+            embedding_cache.save_embedding(matrix, analytes, n_neighbors, pmap_trns, fit)
+    if fit_info is not None:
+        fit_info["pacmap"] = {**fit, "reused_embedding": cached is not None}
     df_pmap = make_df_for_biplot(pmap_trns, df, col_list=cat_cols, prefix="PMAP")
     return df_pmap
 
@@ -198,6 +213,7 @@ def process_dimension_reduction(
     col_date: Optional[str] = None,
     date_range: Optional[Sequence[str]] = None,
     fit_info: Optional[dict] = None,
+    embedding_cache: Optional[Any] = None,
 ) -> Tuple[Tuple[DataFrame, DataFrame, list], DataFrame]:
     """
     Subset `df` to the selected date range/locations/analytes, CLR+scale it,
@@ -230,6 +246,8 @@ def process_dimension_reduction(
         `[start_date, end_date]`, inclusive. No filtering applied if None.
     fit_info : dict, optional
         Filled with the row count and transform/PCA/PaCMAP settings.
+    embedding_cache : object, optional
+        Passed to `run_pmap` to reuse PaCMAP coordinates.
 
     Returns
     -------
@@ -253,6 +271,8 @@ def process_dimension_reduction(
     df_clr = clr_transform_scale(df, cols_numeric_all, cols_numeric_clr, fit_info)
     df_plot_pca, ldg_df, expl_var = run_pca(df_clr, cols_meta, cols_numeric_all, fit_info=fit_info)
     extra = {} if fit_info is None else {"fit_info": fit_info}
+    if embedding_cache is not None:
+        extra["embedding_cache"] = embedding_cache
     df_plot_pmap = run_pmap(df_clr, cols_meta, cols_numeric_all, n_neighbors, **extra)
     if fit_info is not None:
         fit_info["biplot_scaling"] = "each component divided by its range (max - min)"

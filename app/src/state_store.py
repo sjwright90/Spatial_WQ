@@ -16,6 +16,9 @@ Keys per ``sid``:
     clustering    last KMeans run, held until the custom group is finalized or cancelled
     applied       inputs and dataset hash the working data was calculated from, JSON
 
+Shared by all sids: ``wq:cache:{hash}:dr:*`` (whole PCA/PaCMAP results) and
+``wq:pmapcache:{hash}`` (PaCMAP coordinates, keyed on the numeric input only).
+
 Saved sessions are Redis-side ``COPY``s of ``df`` + ``meta`` + ``provenance`` to
 ``session:{user_id}:{name}:df|meta|provenance`` (working data is deliberately excluded and
 recomputed on Apply). A downloadable bundle is a zip of ``df.parquet`` +
@@ -32,8 +35,9 @@ import os
 import re
 import uuid
 import zipfile
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 import redis
 
@@ -64,7 +68,7 @@ _PROVENANCE = "provenance"  # optional in snapshots/bundles: older ones lack it
 _CLUSTERING = "clustering"
 _APPLIED = "applied"
 # Bump when the PCA/PaCMAP pipeline changes, so older cached results stop matching
-REDUCTION_CACHE_VERSION = 2
+REDUCTION_CACHE_VERSION = 3
 BUNDLE_DF_NAME = "df.parquet"
 BUNDLE_META_NAME = "meta.json"
 BUNDLE_PROVENANCE_NAME = "provenance.json"
@@ -301,6 +305,46 @@ class StateStore:
             self.put_bytes(sid, name, value)
             self.r.expire(key, self.ttl)
         return True
+
+    # ---- PaCMAP cache (keyed on the numeric input, shared by all sids) ---
+    @staticmethod
+    def _embedding_key(matrix: np.ndarray, analytes: List[str], n_neighbors: int) -> str:
+        meta = {
+            "cache_version": REDUCTION_CACHE_VERSION,
+            "libs": library_versions(),
+            "analytes": list(analytes),
+            "n_neighbors": n_neighbors,
+            "shape": matrix.shape,
+            "dtype": matrix.dtype.str,
+        }
+        digest = hashlib.sha256(json.dumps(meta, sort_keys=True, default=str).encode("utf-8"))
+        digest.update(np.ascontiguousarray(matrix).tobytes())
+        return f"wq:pmapcache:{digest.hexdigest()}"
+
+    def load_embedding(
+        self, matrix: np.ndarray, analytes: List[str], n_neighbors: int
+    ) -> Optional[Tuple[np.ndarray, Dict[str, Any]]]:
+        """`(coords, fit settings)` previously computed from this exact input, else None."""
+        key = self._embedding_key(matrix, analytes, n_neighbors)
+        data = self.r.get(key)
+        if data is None:
+            return None
+        self.r.expire(key, self.ttl)
+        with np.load(io.BytesIO(data), allow_pickle=False) as npz:
+            return npz["coords"], json.loads(str(npz["fit"]))
+
+    def save_embedding(
+        self,
+        matrix: np.ndarray,
+        analytes: List[str],
+        n_neighbors: int,
+        coords: np.ndarray,
+        fit: Dict[str, Any],
+    ) -> None:
+        buf = io.BytesIO()
+        np.savez(buf, coords=coords, fit=np.array(json.dumps(fit)))
+        key = self._embedding_key(matrix, analytes, n_neighbors)
+        self.r.set(key, buf.getvalue(), ex=self.ttl)
 
     # ---- Redis-side saved sessions (COPY) --------------------------------
     @staticmethod

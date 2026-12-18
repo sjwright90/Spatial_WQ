@@ -7,9 +7,11 @@ import io
 import json
 import unittest
 import zipfile
+from unittest.mock import patch
 
 import dash
 import numpy as np
+import pacmap
 
 from app.src.provenance import dataset_hash
 from test.src.test_app_callbacks import _import_app_entrypoint, _fake_callback_context
@@ -245,6 +247,28 @@ class TestServerSideFlow(unittest.TestCase):
         _, session_t, *_ = self._upload_and_confirm()
         self._apply_with(session_t)
         self.assertEqual(len(calls), 1)
+
+    def test_pacmap_reused_while_numeric_input_is_unchanged(self):
+        _, session_t, *_ = self._upload_and_confirm()
+        with patch.object(pacmap.PaCMAP, "fit_transform", autospec=True) as fit:
+            fit.side_effect = lambda _, x: np.arange(2 * len(x), dtype=np.float32).reshape(-1, 2)
+            first = self._apply_with(session_t)
+            ids = self.store.get_df_master(self.sid)["ENTITY_ID"].tolist()
+            session_t = self.app.finalize_custom_group(1, "Mine", {"Low": ids[:10]}, session_t)[0]
+            again = self._apply_with(session_t)
+            self.assertEqual(fit.call_count, 1)
+            self.assertIn("Mine", again["df_plot_pmap"].columns)
+            for name in ("PMAP1", "PMAP2"):
+                self.assertTrue(first["df_plot_pmap"][name].equals(again["df_plot_pmap"][name]))
+            applies = [e for e in self._events() if e["type"] == "apply"]
+            self.assertEqual(
+                [e["fit"]["pacmap"]["reused_embedding"] for e in applies], [False, True]
+            )
+
+            self._apply_with(session_t, n=6)  # neighbours
+            self._apply_with(session_t, locs=9)  # rows
+            self._apply_with(session_t, features=("Zn", "Cu"))  # values
+            self.assertEqual(fit.call_count, 4)
 
     def test_color_override_apply_updates_server_session(self):
         meta_t, session_t, *_ = self._upload_and_confirm()

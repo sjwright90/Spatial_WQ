@@ -1137,6 +1137,7 @@ def process_working_data(
             col_date=col_date,
             date_range=date_filter_range,
             fit_info=fit_info,
+            embedding_cache=store,
         )
         store.put_working(
             sid,
