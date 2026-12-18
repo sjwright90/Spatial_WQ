@@ -36,5 +36,6 @@ None started; confirm with the user before starting one. Current architecture is
 - The local env differs from the image (e.g. PaCMAP 0.8.0 vs 0.9.1, no `faiss-cpu`, redis-py
   3.5.3), so a passing run doesn't prove behaviour in the container.
 - Don't run `black` with default settings on existing files: it rewrites many unrelated lines.
-  `ruff check` has 4 older findings.
+  `ruff check app test` has 4 older findings, plus the F403/F405 star-import ones in
+  `pages/home.py`.
 - The user runs the app (`docker-compose.smoke.yml`, port 8081); agents don't.

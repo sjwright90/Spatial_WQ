@@ -10,6 +10,14 @@ are in [BUGS.md](BUGS.md).
 - **Graph `selectedData` goes stale.** Dash keeps it across redraws and selections on other
   graphs. Don't read biplot selections directly; use `plot-selection-store`
   (`track_plot_selection`), and add any new biplot redraw trigger to its Inputs.
+- **A new Apply input has several homes**: `ApplyInputs` and `pending_changes` (`pending.py`),
+  `_APPLY_INPUTS` and the callbacks that unpack it (`highlight_apply_button`, `request_export`,
+  `resolve_export`), the `applied` record in `process_working_data`, and the reduction cache key.
+- **A new download** needs a button in `_EXPORT_TARGETS`, its own `export-*-request` store and an
+  output in `request_export`/`resolve_export`, or it skips the pending-changes popup.
+- **Any `session` write resets unapplied dropdown and date edits**: `update_dropdowns` and
+  `update_date_filter_picker` reload the last-applied values (e.g. after a colour override or a
+  new custom group).
 - **`update_map` must not take `custom-color-overrides` as an Input**: a full rebuild resets
   pan/zoom. `patch_map_colors` recolours in place.
 

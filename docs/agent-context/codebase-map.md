@@ -58,7 +58,7 @@ test/src/                 one test file per module; test_app_state_callbacks.py 
 | Redis db 1, `wq:{sid}:*` | `raw` (15 min), `df` (parquet), `meta` (session doc), `dr:pca/pmap/ldg/info`, `provenance`, `clustering`, `applied`; 24 h sliding TTL |
 | Redis db 1, `wq:cache:{hash}:dr:*` | PCA/PaCMAP results shared across tabs and users; 24 h sliding TTL |
 | Redis db 0, `session:{user}:{name}:df\|meta\|provenance` | saved snapshots, 1 week |
-| Browser only | `raw-upload-store`, `custom-color-overrides`, `custom-group-draft`, `plot-selection-store`, `map-relayout-store`, `side_click`, `date-filter-bounds-store` |
+| Browser only | `raw-upload-store`, `custom-color-overrides`, `custom-group-draft`, `plot-selection-store`, `map-relayout-store`, `side_click`, `date-filter-bounds-store`, `export-pending-target`, `export-*-request` |
 
 The session doc holds `meta_data` (column keys, colour and marker dicts, coordinates),
 `plotting_data` (dropdown values and last-applied inputs) and `custom_color_overrides`. A missing

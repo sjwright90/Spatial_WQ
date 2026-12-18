@@ -44,13 +44,16 @@ docker compose pull app && docker compose up -d app
 
 ## 4. Data
 
-- Working state: `wq:{sid}:raw|df|meta|dr:*` in Redis **db 1** (24h sliding TTL, parquet/JSON).
-- Saved sessions: `session:{user}:{name}:df|meta` in **db 0**, **1-week TTL**. Old
+- Working state: `wq:{sid}:raw|df|meta|dr:*|provenance|clustering|applied` in Redis **db 1**
+  (24h sliding TTL, 15 min for `raw`; parquet/JSON), plus the shared PCA/PaCMAP cache
+  `wq:cache:*`.
+- Saved sessions: `session:{user}:{name}:df|meta|provenance` in **db 0**, **1-week TTL**. Old
   `session:{user}` hash saves from earlier versions are not readable.
 - Redis runs with AOF (`redis-data` volume), `--maxmemory 1gb` and `volatile-lru`
   (only keys with a TTL are evicted). AOF is instance-wide, so `wq:*` is logged too.
   Size `maxmemory` to the droplet; evicted/expired state shows "session expired".
-- For durable archives use the app's "Download session (.zip)" (df.parquet + meta.json).
+- For durable archives use the app's "Download session (.zip)" (df.parquet + meta.json +
+  provenance.json).
 - Redis is not published on a host port; reachable only on the compose network.
 
 ## Notes
