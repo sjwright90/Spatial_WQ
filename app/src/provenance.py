@@ -22,7 +22,8 @@ LIBS = (
     "pacmap",
     "numba",
     "scipy",
-    "voyager",
+    "faiss-cpu",  # pacmap>=0.9 neighbor search
+    "voyager",  # pacmap 0.8 neighbor search
     "llvmlite",
     "pyarrow",
 )
@@ -88,24 +89,53 @@ class ProvenanceEvent:
         return jsonable({**out, **details})
 
 
+def format_json(value: Any, depth: int = 0) -> str:
+    """Indented JSON, but with each list of plain values kept on one line."""
+    if isinstance(value, dict) and value:
+        items = [f"{json.dumps(k)}: {format_json(v, depth + 1)}" for k, v in value.items()]
+        brackets = "{}"
+    elif isinstance(value, list) and any(isinstance(v, (dict, list)) for v in value):
+        items = [format_json(v, depth + 1) for v in value]
+        brackets = "[]"
+    else:
+        return json.dumps(value)
+    pad = "  " * (depth + 1)
+    body = ",\n".join(pad + item for item in items)
+    return f"{brackets[0]}\n{body}\n{'  ' * depth}{brackets[1]}"
+
+
 def new_history() -> Dict[str, Any]:
     return {"schema_version": SCHEMA_VERSION, "events": []}
 
 
-def category_methods(
+def describe_categories(
     draft: Dict[str, List[str]], clusters: Optional[Dict[str, List[str]]]
-) -> Dict[str, str]:
-    """How each draft category was made, given the last KMeans assignments:
-    same members as a cluster (renamed or not), a cluster name with changed
-    members, or manual."""
+) -> List[Dict[str, Any]]:
+    """`{name, method, cluster, members}` per draft category, given the last
+    KMeans assignments. `method` is kmeans (same members as a cluster, renamed
+    or not), kmeans_edited (cluster name kept, members changed) or manual;
+    `cluster` names the KMeans cluster it came from."""
     clusters = clusters or {}
-    cluster_sets = [set(ids) for ids in clusters.values()]
-    methods = {}
+    out = []
     for name, ids in draft.items():
-        if set(ids) in cluster_sets:
-            methods[name] = METHOD_KMEANS
+        match = next((c for c, members in clusters.items() if set(members) == set(ids)), None)
+        if match is not None:
+            method, cluster = METHOD_KMEANS, match
         elif name in clusters:
-            methods[name] = METHOD_KMEANS_EDITED
+            method, cluster = METHOD_KMEANS_EDITED, name
         else:
-            methods[name] = METHOD_MANUAL
-    return methods
+            method, cluster = METHOD_MANUAL, None
+        out.append({"name": name, "method": method, "cluster": cluster, "members": ids})
+    return out
+
+
+def summarize_kmeans_run(run: Dict[str, Any], categories: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """`run` with member lists only for clusters no category reproduces exactly,
+    so IDs already listed under a category aren't repeated."""
+    kept = {c["cluster"] for c in categories if c["method"] == METHOD_KMEANS}
+    out = {k: v for k, v in run.items() if k != "assignments"}
+    out["cluster_sizes"] = {name: len(ids) for name, ids in run["assignments"].items()}
+    out["changed_or_unused_clusters"] = {
+        name: ids for name, ids in run["assignments"].items() if name not in kept
+    }
+    return out

@@ -324,6 +324,12 @@ class TestServerSideFlow(unittest.TestCase):
             [c["method"] for c in group["categories"]], ["kmeans", "kmeans_edited", "manual"]
         )
         self.assertEqual(group["kmeans_run"]["fit"]["kmeans"]["params"]["n_clusters"], 3)
+        self.assertEqual([c["cluster"] for c in group["categories"]], [first, second, None])
+        self.assertEqual(
+            group["kmeans_run"]["changed_or_unused_clusters"],
+            {second: clusters[second], third: clusters[third]},
+        )
+        self.assertNotIn("assignments", group["kmeans_run"])
         self.assertEqual(group["dataset_sha256_before"], miss["dataset_sha256"])
         self.assertEqual(
             group["dataset_sha256"], dataset_hash(self.store.get_bytes(self.sid, "df"))
@@ -343,6 +349,9 @@ class TestServerSideFlow(unittest.TestCase):
         _, session_t, _ = self._apply(meta_t, session_t)
         events = self._events()
         bundle = self.store.export_bundle(self.sid)
+        with zipfile.ZipFile(io.BytesIO(bundle)) as zf:
+            text = zf.read("provenance.json").decode()
+        self.assertIn('"analytes": ["Zn", "Cu", "Pb"]', text)  # lists stay on one line
         self.store.import_bundle("sid-zip", bundle)
         self.assertEqual(self._events("sid-zip"), events)
         self.app.save_session_data_to_redis(1, session_t, "alice", "run1", self.sid)
