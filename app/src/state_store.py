@@ -41,6 +41,7 @@ from .provenance import (
     ProvenanceEvent,
     dataset_hash,
     environment_info,
+    format_json,
     library_versions,
     new_history,
 )
@@ -350,7 +351,7 @@ class StateStore:
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:  # parquet is already compressed
             zf.writestr(BUNDLE_DF_NAME, self.get_bytes(sid, "df"))
             zf.writestr(BUNDLE_META_NAME, self.get_bytes(sid, "meta"))
-            history = json.dumps(self.get_provenance(sid), indent=2)
+            history = format_json(self.get_provenance(sid))
             zf.writestr(BUNDLE_PROVENANCE_NAME, history)
         return buf.getvalue()
 

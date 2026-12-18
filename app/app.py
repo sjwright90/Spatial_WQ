@@ -33,7 +33,12 @@ from src.callbacks import callback_prevent_initial_output
 from src.logging_config import configure_logging, get_logger
 from src.error_handling import log_and_prevent_update, log_and_surface_error
 from src.store_utils import load_store, dump_store
-from src.provenance import METHOD_MANUAL, category_methods, dataset_hash
+from src.provenance import (
+    METHOD_MANUAL,
+    dataset_hash,
+    describe_categories,
+    summarize_kmeans_run,
+)
 
 from src.session_manager import (  # noqa: F401 - legacy hash-based helpers, no longer used by callbacks
     save_to_redis,
@@ -1491,18 +1496,15 @@ def finalize_custom_group(
     store.put_df_master(sid, df_master, session_doc["meta_data"]["cols_key_meta"]["date"])
     store.put_session(sid, session_doc)
     clustering = store.get_clustering(sid)
-    methods = category_methods(draft, clustering and clustering["assignments"])
-    used_kmeans = any(method != METHOD_MANUAL for method in methods.values())
+    categories = describe_categories(draft, clustering and clustering["assignments"])
+    used_kmeans = any(c["method"] != METHOD_MANUAL for c in categories)
     store.append_provenance(
         sid,
         "custom_group",
         {
             "name": new_col_name.strip(),
-            "categories": [
-                {"name": name, "method": methods[name], "members": members}
-                for name, members in draft.items()
-            ],
-            "kmeans_run": clustering if used_kmeans else None,
+            "categories": categories,
+            "kmeans_run": summarize_kmeans_run(clustering, categories) if used_kmeans else None,
             "dataset_sha256_before": hash_before,
         },
     )
