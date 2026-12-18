@@ -19,7 +19,6 @@ from src.data_model import ROLE_REGISTRY, ColumnRole, ColumnMapping
 from src.data_mapping import ValidationIssue
 
 from src.data_process import (
-    json_to_pandas,
     merge_color_overrides,
     build_color_mapping_export_df,
     build_custom_group_export_df,
@@ -34,10 +33,16 @@ from src.logging_config import configure_logging, get_logger
 from src.error_handling import log_and_prevent_update, log_and_surface_error
 from src.store_utils import load_store, dump_store
 
-from src.session_manager import (
+from src.session_manager import (  # noqa: F401 - legacy hash-based helpers, no longer used by callbacks
     save_to_redis,
     load_from_redis,
     list_keys,
+)
+from src.state_store import (
+    StateMissing,
+    StateStore,
+    RAW_TTL_SECONDS,
+    get_state_store,
 )
 
 from pages.home import (
@@ -55,7 +60,45 @@ logger = get_logger(__name__)
 server = Flask(__name__)
 app = dash.Dash(__name__, server=server, external_stylesheets=[dbc.themes.BOOTSTRAP])
 
-app.layout = create_page_map()
+# Callable (not create_page_map()): Dash evaluates it per page load, so each
+# browser tab gets its own `sid` and therefore its own server-side state.
+app.layout = create_page_map
+
+
+# ---- server-side state helpers --------------------------------------------
+# dcc.Store payloads for session / meta-data / working-data are small
+# `{"sid", "ver"}` tokens (see src/state_store.py). `ver` changes on every
+# write so each token still fires every callback that Inputs on it.
+SESSION_EXPIRED_MSG = "Session expired or was evicted - please re-upload your data."
+
+
+def _store() -> StateStore:
+    """Looked up per call (not bound at import) so tests can swap the store."""
+    return get_state_store()
+
+
+def _sid_of(token: Optional[Any]) -> Optional[str]:
+    """The sid carried by a session/meta-data/working-data token, else None."""
+    return token.get("sid") if isinstance(token, dict) else None
+
+
+def _tokens(sid: str) -> Tuple[dict, dict]:
+    """(session_token, meta_token) - fresh versions for a session-doc write."""
+    return StateStore.new_token(sid), StateStore.new_token(sid)
+
+
+def _resolve_meta(meta_data: Optional[Any]) -> Optional[dict]:
+    """The `meta_data` dict behind a meta-data store value: a token (read it
+    from the server-side session doc), or a legacy inline JSON string."""
+    if meta_data is None:
+        return None
+    if isinstance(meta_data, str):
+        return load_store(meta_data)
+    return _store().get_session(meta_data["sid"])["meta_data"]
+
+
+def _expired_alert() -> dbc.Alert:
+    return dbc.Alert(SESSION_EXPIRED_MSG, color="warning", dismissable=True, duration=15000)
 
 
 @app.callback(
@@ -105,14 +148,17 @@ _MAPPED_ROLE_SPECS = [spec for spec in ROLE_REGISTRY if spec.role != ColumnRole.
     Output("mapping-issues-container", "children", allow_duplicate=True),
     Output("mapping-issues-container", "is_open", allow_duplicate=True),
     Input("upload-data", "contents"),
+    State("sid", "data"),
     prevent_initial_call=True,
 )
 def stage_raw_upload(
     contents: Optional[str],
+    sid: Optional[str],
 ) -> Tuple[Optional[str], bool, List[list], List[Any], list, bool]:
     """Decode an uploaded CSV's header row and open the column-mapping modal
-    with one dropdown per mapped role, populated with the file's columns."""
-    if contents is None:
+    with one dropdown per mapped role, populated with the file's columns.
+    The CSV itself (base64 text) is staged server-side for confirm_mapping."""
+    if contents is None or sid is None:
         raise PreventUpdate
     n_roles = len(_MAPPED_ROLE_SPECS)
     try:
@@ -129,10 +175,11 @@ def stage_raw_upload(
             [html.Li(f"❌ Could not parse uploaded file: {e}")],
             True,
         )
+    _store().put_bytes(sid, "raw", content_string.encode("ascii"), ttl=RAW_TTL_SECONDS)
     options = [{"label": col, "value": col} for col in columns]
     reset_values = [[] if spec.multi else None for spec in _MAPPED_ROLE_SPECS]
     return (
-        dump_store({"content_string": content_string, "columns": columns}),
+        dump_store({"columns": columns}),
         True,  # open the mapping modal
         [options] * n_roles,
         reset_values,
@@ -194,15 +241,17 @@ def _validation_issues_to_list_items(issues: List[ValidationIssue]) -> List[html
     Output("mapping-modal", "is_open", allow_duplicate=True),
     Output("mapping-issues-container", "children", allow_duplicate=True),
     Output("mapping-issues-container", "is_open", allow_duplicate=True),
+    Output("custom-color-overrides", "data", allow_duplicate=True),
     Input("confirm-mapping-button", "n_clicks"),
     State("raw-upload-store", "data"),
     State({"type": "role-mapping", "role": ALL}, "value"),
     State({"type": "role-mapping", "role": ALL}, "id"),
     State({"type": "group-color-mapping", "group": ALL}, "value"),
     State({"type": "group-color-mapping", "group": ALL}, "id"),
+    State("sid", "data"),
     prevent_initial_call=True,
 )
-@log_and_prevent_update("app.callbacks.mapping", fallback=(dash.no_update,) * 7)
+@log_and_prevent_update("app.callbacks.mapping", fallback=(dash.no_update,) * 8)
 def confirm_mapping(
     n_clicks: Optional[int],
     raw_upload_data: Optional[str],
@@ -210,13 +259,27 @@ def confirm_mapping(
     role_ids: List[dict],
     group_color_values: List[Optional[str]],
     group_color_ids: List[dict],
+    sid: Optional[str],
 ) -> tuple:
     """Build a ColumnMapping from the modal's dropdowns, validate/ingest the
-    upload via DataPreprocessor, and populate the session stores."""
-    if raw_upload_data is None:
+    upload via DataPreprocessor, write df/meta server-side, and emit tokens."""
+    if raw_upload_data is None or sid is None:
         raise PreventUpdate
 
-    raw = load_store(raw_upload_data)
+    try:
+        content_string = _store().get_bytes(sid, "raw").decode("ascii")
+    except StateMissing:
+        logger.warning("Staged upload for sid %s expired before mapping was confirmed", sid)
+        return (
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            _expired_alert(),
+            True,
+            [html.Li("❌ The staged upload expired - please upload the file again.")],
+            True,
+            dash.no_update,
+        )
     role_value_map = {id_["role"]: value for id_, value in zip(role_ids, role_values)}
     group_colors = {
         id_["group"]: value for id_, value in zip(group_color_ids, group_color_values) if value
@@ -235,7 +298,7 @@ def confirm_mapping(
         group_colors=group_colors,
     )
 
-    data_preprocessor = DataPreprocessor(raw["content_string"], mapping)
+    data_preprocessor = DataPreprocessor(content_string, mapping)
     issue_items = _validation_issues_to_list_items(data_preprocessor.validation.issues)
 
     if data_preprocessor.validation.has_errors:
@@ -247,9 +310,18 @@ def confirm_mapping(
             True,  # keep the modal open so the user can fix the mapping
             issue_items,
             True,
+            dash.no_update,
         )
 
-    session_dict = data_preprocessor.get_session_dict()
+    session_doc = data_preprocessor.get_session_doc()
+    store = _store()
+    store.put_df_master(
+        sid, data_preprocessor.df_master, session_doc["meta_data"]["cols_key_meta"]["date"]
+    )
+    store.put_session(sid, session_doc)
+    store.clear_working(sid)  # new upload invalidates any previous PCA/PaCMAP result
+    store.delete(sid, "raw")
+    session_token, meta_token = _tokens(sid)
 
     if data_preprocessor.validation.warnings:
         alert = dbc.Alert(
@@ -273,13 +345,14 @@ def confirm_mapping(
         keep_modal_open = False
 
     return (
-        dump_store(session_dict["meta_data"]),
-        dump_store(session_dict),
+        meta_token,
+        session_token,
         None,  # clear working data on new upload
         alert,
         keep_modal_open,
         issue_items,  # warnings, if any, stay visible after closing
         bool(issue_items),
+        None,  # new dataset: drop the previous upload's color overrides (matches session doc's {})
     )
 
 
@@ -292,13 +365,18 @@ def confirm_mapping(
 )
 @log_and_prevent_update("app.callbacks.redis")
 def update_redis_keys(n_clicks: Optional[int], session_id: Optional[str]) -> Any:
-    """List saved Redis session keys for the given user session ID."""
+    """List saved Redis session names for the given user ID."""
     if n_clicks is None or session_id is None:
         return dash.no_update
     logger.info("Loading Redis keys for session: %s", session_id)
-    keys = list_keys(session_id)
+    keys = _store().list_snapshots(session_id)
     options = [{"label": key, "value": key} for key in keys]
     return options, options[0]["value"] if options else None
+
+
+def _valid_snapshot_ids(session_id: str, key: str) -> bool:
+    """':' delimits `session:{user}:{name}:{part}` Redis keys, so it can't appear in either."""
+    return ":" not in session_id and ":" not in key
 
 
 # IMPORT DATA FROM REDIS
@@ -308,52 +386,45 @@ def update_redis_keys(n_clicks: Optional[int], session_id: Optional[str]) -> Any
     Output("session", "data", allow_duplicate=True),
     Output("meta-data", "data", allow_duplicate=True),
     Output("working-data", "data", allow_duplicate=True),
+    Output("custom-color-overrides", "data", allow_duplicate=True),
     Input("redis-import-button", "n_clicks"),
     State("user-session-id", "value"),
     State("user-redis-key-dropdown", "value"),
+    State("sid", "data"),
     prevent_initial_call=True,
 )
 @log_and_surface_error(
     "app.callbacks.redis",
     error_output_index=0,
-    fallback=(False, dash.no_update, dash.no_update, dash.no_update),
+    fallback=(False, dash.no_update, dash.no_update, dash.no_update, dash.no_update),
 )
 def load_session_data(
-    n_clicks: Optional[int], session_id: Optional[str], key: Optional[str]
-) -> Tuple[str, bool, Any, Any, Any]:
-    """Load a previously saved session blob from Redis and repopulate the stores."""
-    if session_id is None or key is None:
-        return (
-            "No session ID or key provided.",
-            False,  # Disable clear save output
-            dash.no_update,
-            dash.no_update,
-            dash.no_update,
-        )
+    n_clicks: Optional[int],
+    session_id: Optional[str],
+    key: Optional[str],
+    sid: Optional[str],
+) -> Tuple[str, bool, Any, Any, Any, Any]:
+    """Copy a saved session (df + meta) into this page's server-side state and
+    restore its saved color overrides. PCA/PaCMAP results are not saved - click
+    Apply to recompute them."""
+    no_change = (dash.no_update,) * 4
+    if session_id is None or key is None or sid is None:
+        return ("No session ID or key provided.", False, *no_change)
     logger.info("Loading session - User: %s, Session: %s", session_id, key)
-    session = load_store(load_from_redis(session_id, key))
-    if session is None:
-        return (
-            f"No session data found for user '{session_id}' with key '{key}'.",
-            False,  # Disable clear save output
-            dash.no_update,
-            dash.no_update,
-            dash.no_update,
-        )
+    if not _valid_snapshot_ids(session_id, key) or not _store().load_snapshot(
+        sid, session_id, key
+    ):
+        return (f"No session data found for user '{session_id}' with key '{key}'.", False, *no_change)
     logger.info("Session loaded successfully: %s", key)
-    meta_data = session.get("meta_data", {})
-    working_data = session.get("working_data", {})
-    if not working_data:
-        working_data = None
-    else:
-        working_data = dump_store(working_data)
-
+    session_token, meta_token = _tokens(sid)
+    overrides = _store().get_session(sid).get("custom_color_overrides") or {}
     return (
-        f"Session '{key}' loaded successfully for user '{session_id}'.",
+        f"Session '{key}' loaded for user '{session_id}'. Click Apply to rebuild the plots.",
         False,
-        dump_store(session),
-        dump_store(meta_data),
-        working_data,
+        session_token,
+        meta_token,
+        None,
+        dump_store(overrides),
     )
 
 
@@ -365,20 +436,27 @@ def load_session_data(
     State("session", "data"),
     State("user-session-id", "value"),
     State("user-redis-key-text", "value"),
+    State("sid", "data"),
     prevent_initial_call=True,
 )
 @log_and_surface_error("app.callbacks.redis", error_output_index=0, fallback=(False,))
 def save_session_data_to_redis(
     n_clicks: Optional[int],
-    session: Optional[str],
+    session: Optional[dict],
     session_id: Optional[str],
     key: Optional[str],
+    sid: Optional[str],
 ) -> Tuple[str, bool]:
-    """Save the current session blob to Redis under `session_id`/`key`."""
-    if session is None or session_id is None or key is None or len(key) == 0:
+    """Save the current session's df + meta to Redis under `session_id`/`key`."""
+    if session is None or session_id is None or key is None or len(key) == 0 or sid is None:
         return "No session data to save or missing session ID/key.", False
+    if not _valid_snapshot_ids(session_id, key):
+        return "User ID and session name cannot contain ':'.", False
     logger.info("Saving session - User: %s, Session: %s", session_id, key)
-    save_to_redis(session_id, key, session)
+    try:
+        _store().save_snapshot(sid, session_id, key)
+    except StateMissing:
+        return SESSION_EXPIRED_MSG, False
     logger.info("Session saved successfully: %s", key)
     return (
         f"Session '{key}' saved successfully for user '{session_id}'.\nExpires in 1 week.",
@@ -386,7 +464,7 @@ def save_session_data_to_redis(
     )
 
 
-# DOWNLOAD SESSION AS JSON
+# DOWNLOAD SESSION AS A ZIP BUNDLE (df.parquet + meta.json)
 @app.callback(
     Output("download-session-json", "data"),
     Input("download-session-button", "n_clicks"),
@@ -394,12 +472,54 @@ def save_session_data_to_redis(
     prevent_initial_call=True,
 )
 @log_and_prevent_update("app.callbacks.redis")
-def download_session_as_json(n_clicks: Optional[int], session: Optional[str]) -> Any:
-    """Offer the current session blob as a downloadable JSON file."""
-    if session is None:
+def download_session_as_json(n_clicks: Optional[int], session: Optional[dict]) -> Any:
+    """Offer the current session (df + meta, no PCA/PaCMAP results) as a .zip."""
+    sid = _sid_of(session)
+    if sid is None:
         return dash.no_update
-    logger.info("Downloading session as JSON...")
-    return dcc.send_string(session, filename="session_data.json", mime_type="application/json")
+    logger.info("Downloading session bundle...")
+    try:
+        bundle = _store().export_bundle(sid)
+    except StateMissing:
+        return dash.no_update
+    return dcc.send_bytes(bundle, filename="session_data.zip")
+
+
+# UPLOAD A SESSION ZIP BUNDLE
+@app.callback(
+    Output("session", "data", allow_duplicate=True),
+    Output("meta-data", "data", allow_duplicate=True),
+    Output("working-data", "data", allow_duplicate=True),
+    Output("global-alert-container", "children", allow_duplicate=True),
+    Output("custom-color-overrides", "data", allow_duplicate=True),
+    Input("upload-session-bundle", "contents"),
+    State("sid", "data"),
+    prevent_initial_call=True,
+)
+@log_and_prevent_update("app.callbacks.redis", fallback=(dash.no_update,) * 5)
+def upload_session_bundle(contents: Optional[str], sid: Optional[str]) -> tuple:
+    """Unpack a downloaded session .zip into this page's server-side state.
+    PCA/PaCMAP results aren't in the bundle - click Apply to recompute them."""
+    if contents is None or sid is None:
+        raise PreventUpdate
+    try:
+        data = base64.b64decode(contents.split(",", 1)[1])
+        _store().import_bundle(sid, data)
+    except Exception as e:  # bad zip / missing members / invalid parquet or JSON
+        logger.warning("Could not import session bundle: %s", e)
+        alert = dbc.Alert(
+            f"❌ Could not load session bundle: {e}", color="danger", dismissable=True
+        )
+        return dash.no_update, dash.no_update, dash.no_update, alert, dash.no_update
+    session_token, meta_token = _tokens(sid)
+    overrides = _store().get_session(sid).get("custom_color_overrides") or {}
+    alert = dbc.Alert(
+        "✅ Session loaded. Click Apply to rebuild the plots.",
+        color="success",
+        dismissable=True,
+        duration=10000,
+    )
+    return session_token, meta_token, None, alert, dump_store(overrides)
 
 
 # CLEAR SAVE OUTPUT
@@ -426,17 +546,18 @@ def clear_save_message(n: Optional[int]) -> Tuple[None, bool]:
 )
 @log_and_prevent_update("app.callbacks.session", fallback=(0, 0, {}, [0, 0]))
 def update_date_range_slider(
-    session: Optional[str],
+    session: Optional[dict],
 ) -> Tuple[int, int, dict, List[int]]:
     """Rebuild the date-range slider's bounds/marks from the mapped date column."""
-    if session is None:
+    sid = _sid_of(session)
+    if sid is None:
         return 0, 0, {}, [0, 0]
-    session = load_store(session)
-    col_date = session["meta_data"]["cols_key_meta"]["date"]
+    store = _store()
+    col_date = store.get_session(sid)["meta_data"]["cols_key_meta"]["date"]
     if not col_date:
         # No date column mapped - date-range filtering is disabled.
         return 0, 0, {}, [0, 0]
-    df_master = json_to_pandas(session, "df_master", col_date)
+    df_master = store.get_df_master(sid, columns=[col_date])
     date_min = int(df_master[col_date].dt.year.min())
     date_max = int(df_master[col_date].dt.year.max())
     marks = {i: str(i) for i in range(date_min, date_max + 1, 5)}
@@ -444,10 +565,10 @@ def update_date_range_slider(
     return date_min, date_max, marks, [date_min, date_max]
 
 
-def _get_date_filter_bounds(session: Dict[str, Any]) -> Optional[List[str]]:
+def _get_date_filter_bounds(sid: str, session: Dict[str, Any]) -> Optional[List[str]]:
     """Derive the mapped date column's actual [min, max] (as ISO date
-    strings) from an already-`load_store`'d session dict, or None if no date
-    column is mapped. Shared by update_date_filter_picker and
+    strings) from the sid's server-side df plus its already-loaded session
+    doc, or None if no date column is mapped. Shared by update_date_filter_picker and
     update_date_filter_indicator so both always agree on the true bounds -
     neither depends on date-filter-bounds-store having already been written
     by the other callback, which Dash gives no ordering guarantee on since
@@ -455,7 +576,7 @@ def _get_date_filter_bounds(session: Dict[str, Any]) -> Optional[List[str]]:
     col_date = session["meta_data"]["cols_key_meta"]["date"]
     if not col_date:
         return None
-    df_master = json_to_pandas(session, "df_master", col_date)
+    df_master = _store().get_df_master(sid, columns=[col_date])
     date_min = str(df_master[col_date].min().date())
     date_max = str(df_master[col_date].max().date())
     return [date_min, date_max]
@@ -476,7 +597,7 @@ def _get_date_filter_bounds(session: Dict[str, Any]) -> Optional[List[str]]:
 @log_and_prevent_update(
     "app.callbacks.session", fallback=(None, None, None, True, True, "")
 )
-def update_date_filter_picker(session: Optional[str]) -> tuple:
+def update_date_filter_picker(session: Optional[dict]) -> tuple:
     """Rebuild the upstream date-Filter's available range from the mapped
     date column, restoring the last-Applied filter range from
     session["plotting_data"]["date_filter_range_dropdown_value"] if present
@@ -485,10 +606,11 @@ def update_date_filter_picker(session: Optional[str]) -> tuple:
     is stashed in date-filter-bounds-store (for Reset) and shown as a hint,
     but not enforced as a hard constraint on the pickers - a typed/picked
     date outside it is accepted rather than silently reverted."""
-    if session is None:
+    sid = _sid_of(session)
+    if sid is None:
         return None, None, None, True, True, ""
-    session = load_store(session)
-    bounds = _get_date_filter_bounds(session)
+    session = _store().get_session(sid)
+    bounds = _get_date_filter_bounds(sid, session)
     if bounds is None:
         # No date column mapped - date filtering is disabled.
         return None, None, None, True, True, ""
@@ -531,7 +653,7 @@ def reset_date_filter(n_clicks: Optional[int], bounds: Optional[list]) -> tuple:
 def update_date_filter_indicator(
     start_date: Optional[str],
     end_date: Optional[str],
-    session: Optional[str],
+    session: Optional[dict],
 ) -> Union[str, dbc.Badge]:
     """Show "Date filter pending" when the live pickers differ from what's
     actually Applied (session["plotting_data"]["date_filter_range_dropdown_value"]),
@@ -543,10 +665,11 @@ def update_date_filter_indicator(
     update_date_filter_picker uses) rather than read from
     date-filter-bounds-store, since Dash gives no ordering guarantee between
     the two callbacks that both fire off Input("session", "data")."""
-    if not start_date or not end_date or session is None:
+    sid = _sid_of(session)
+    if not start_date or not end_date or sid is None:
         return ""
-    session = load_store(session)
-    bounds = _get_date_filter_bounds(session)
+    session = _store().get_session(sid)
+    bounds = _get_date_filter_bounds(sid, session)
     if bounds is None:
         return ""
     date_min, date_max = bounds
@@ -587,13 +710,13 @@ def update_date_filter_indicator(
     prevent_initial_call=True,
 )
 @log_and_prevent_update("app.callbacks.session", fallback=([],) * 11)
-def update_dropdowns(session: Optional[str]) -> tuple:
+def update_dropdowns(session: Optional[dict]) -> tuple:
     """Populate every plotting/feature/location dropdown from the session's
     remembered plotting_data defaults."""
-    if session is None:
+    sid = _sid_of(session)
+    if sid is None:
         return [], [], [], [], [], [], [], [], [], [], []
-    session = load_store(session)
-    plotting_data = session["plotting_data"]
+    plotting_data = _store().get_session(sid)["plotting_data"]
     return (
         plotting_data["map_group_dropdown_options"],
         plotting_data["map_group_dropdown_value"],
@@ -620,13 +743,13 @@ def update_dropdowns(session: Optional[str]) -> tuple:
 )
 @log_and_prevent_update("app.callbacks.color_picker", fallback=([], None, False))
 def populate_color_picker_group_dropdown(
-    n_clicks: Optional[int], meta_data: Optional[str]
+    n_clicks: Optional[int], meta_data: Optional[Any]
 ) -> Tuple[list, Optional[str], bool]:
     """Populate the color-picker's group dropdown with every active plotting
     group (including user-created custom groups) and open the modal."""
     if meta_data is None:
         raise PreventUpdate
-    meta_data = load_store(meta_data)
+    meta_data = _resolve_meta(meta_data)
     plotting_groups = meta_data["cols_key_meta"]["plotting_groups"]
     return plotting_groups, None, True
 
@@ -659,13 +782,13 @@ def _color_swatch_row(value: Any, hex_color: str) -> html.Div:
 )
 @log_and_prevent_update("app.callbacks.color_picker", fallback=[])
 def populate_color_picker_value_list(
-    group_col: Optional[str], meta_data: Optional[str], custom_color_overrides: Optional[str]
+    group_col: Optional[str], meta_data: Optional[Any], custom_color_overrides: Optional[str]
 ) -> list:
     """Render a color-input row per value of the selected plotting group,
     pre-filled with its effective (override-merged) color."""
     if not group_col or meta_data is None:
         return []
-    meta_data = load_store(meta_data)
+    meta_data = _resolve_meta(meta_data)
     overrides = load_store(custom_color_overrides) or {}
     default_colors = meta_data["dict_generic_colors"].get(group_col, {})
     effective_colors = merge_color_overrides({group_col: default_colors}, overrides)[group_col]
@@ -694,22 +817,25 @@ def apply_color_overrides(
     group_col: Optional[str],
     swatch_values: List[str],
     swatch_ids: List[dict],
-    session: Optional[str],
+    session: Optional[dict],
     custom_color_overrides: Optional[str],
-) -> Tuple[str, str, bool]:
+) -> Tuple[dict, str, bool]:
     """Write the modal's current swatch values into
     session["custom_color_overrides"][group_col] and close the modal."""
-    if not group_col or session is None:
+    sid = _sid_of(session)
+    if not group_col or sid is None:
         raise PreventUpdate
-    session = load_store(session)
+    store = _store()
+    session_doc = store.get_session(sid)
     overrides = load_store(custom_color_overrides) or {}
     group_overrides = dict(overrides.get(group_col, {}))
     for id_, hex_color in zip(swatch_ids, swatch_values):
         group_overrides[id_["value"]] = hex_color
     overrides[group_col] = group_overrides
-    session["custom_color_overrides"] = overrides
+    session_doc["custom_color_overrides"] = overrides
+    store.put_session(sid, session_doc)
     logger.info("Applied %d color override(s) for group '%s'", len(group_overrides), group_col)
-    return dump_store(session), dump_store(overrides), False
+    return StateStore.new_token(sid), dump_store(overrides), False
 
 
 # COLOR PICKER: reset a group's colors back to the auto-generated/predefined defaults
@@ -728,26 +854,29 @@ def apply_color_overrides(
 def reset_color_overrides(
     n_clicks: Optional[int],
     group_col: Optional[str],
-    meta_data: Optional[str],
-    session: Optional[str],
+    meta_data: Optional[Any],
+    session: Optional[dict],
     custom_color_overrides: Optional[str],
-) -> Tuple[str, str, list]:
+) -> Tuple[dict, str, list]:
     """Drop `group_col`'s entry from custom_color_overrides, falling back to
     the default palette, and re-render the now-unoverridden swatch rows."""
-    if not group_col or session is None or meta_data is None:
+    sid = _sid_of(session)
+    if not group_col or sid is None or meta_data is None:
         raise PreventUpdate
-    session = load_store(session)
-    meta_data = load_store(meta_data)
+    store = _store()
+    session_doc = store.get_session(sid)
+    meta_data = session_doc["meta_data"]
     overrides = load_store(custom_color_overrides) or {}
     overrides.pop(group_col, None)
-    session["custom_color_overrides"] = overrides
+    session_doc["custom_color_overrides"] = overrides
+    store.put_session(sid, session_doc)
     default_colors = meta_data["dict_generic_colors"].get(group_col, {})
     rows = [
         _color_swatch_row(value, hex_color)
         for value, hex_color in sorted(default_colors.items(), key=lambda kv: str(kv[0]))
     ]
     logger.info("Reset color overrides for group '%s'", group_col)
-    return dump_store(session), dump_store(overrides), rows
+    return StateStore.new_token(sid), dump_store(overrides), rows
 
 
 # GENERATE THE MAP
@@ -763,7 +892,7 @@ def reset_color_overrides(
 @callback_prevent_initial_output
 def update_map(
     map_group: Optional[str],
-    meta_data: Optional[str],
+    meta_data: Optional[Any],
     relayoutData: Optional[dict],
     custom_color_overrides: Optional[str],
 ) -> Any:
@@ -791,7 +920,7 @@ def update_map(
     # find what is triggering the callback
     ctx_call = ctx.triggered_id
 
-    meta_data = load_store(meta_data)
+    meta_data = _resolve_meta(meta_data)
 
     df_coords = pd.read_json(io.StringIO(meta_data["df_coordinate"]))
 
@@ -841,7 +970,7 @@ def update_map(
 def patch_map_colors(
     custom_color_overrides: Optional[str],
     map_group: Optional[str],
-    meta_data: Optional[str],
+    meta_data: Optional[Any],
     current_fig: Optional[dict],
 ) -> Any:
     """Patch each trace's `marker.color` in place when a color override is
@@ -852,7 +981,7 @@ def patch_map_colors(
     """
     if not map_group or meta_data is None or not current_fig:
         raise PreventUpdate
-    meta_data = load_store(meta_data)
+    meta_data = _resolve_meta(meta_data)
     overrides = load_store(custom_color_overrides) or {}
     default_colors = meta_data["dict_generic_colors"].get(map_group, {})
     effective_colors = merge_color_overrides({map_group: default_colors}, overrides).get(
@@ -890,6 +1019,7 @@ def store_map_relayout_data(relayoutData: Optional[dict]) -> Any:
 @app.callback(
     Output("working-data", "data"),
     Output("session", "data", allow_duplicate=True),
+    Output("global-alert-container", "children", allow_duplicate=True),
     [
         Input(component_id="apply-button", component_property="n_clicks"),
     ],
@@ -909,7 +1039,7 @@ def store_map_relayout_data(relayoutData: Optional[dict]) -> Any:
 @callback_prevent_initial_output
 def process_working_data(
     n_clicks: Optional[int],
-    session: Optional[str],
+    session: Optional[dict],
     feature_selection: Optional[List[str]],
     loc_id_selection: Optional[List[str]],
     n_neighbors: Optional[int],
@@ -918,16 +1048,23 @@ def process_working_data(
     plot_group_2: Optional[str],
     date_filter_start: Optional[str],
     date_filter_end: Optional[str],
-) -> Tuple[Optional[str], Any]:
-    """Run PCA/PaCMAP on the selected analytes/locations and store the results."""
-    if session is None:
-        return None, dash.no_update
+) -> Tuple[Optional[dict], Any, Any]:
+    """Run PCA/PaCMAP on the selected analytes/locations and store the results
+    server-side, emitting new working-data/session tokens."""
+    sid = _sid_of(session)
+    if sid is None:
+        return None, dash.no_update, dash.no_update
     if not feature_selection or not loc_id_selection:
-        return None, dash.no_update
+        return None, dash.no_update, dash.no_update
 
-    session = load_store(session)
-    meta_data = session["meta_data"]
-    df_master = json_to_pandas(session, "df_master", meta_data["cols_key_meta"]["date"])
+    store = _store()
+    try:
+        session_doc = store.get_session(sid)
+        meta_data = session_doc["meta_data"]
+        df_master = store.get_df_master(sid)
+    except StateMissing:
+        logger.warning("Apply on expired session %s", sid)
+        return None, dash.no_update, _expired_alert()
 
     if not isinstance(n_neighbors, int) or not (1 <= n_neighbors < len(df_master)):
         logger.warning(
@@ -935,7 +1072,7 @@ def process_working_data(
             n_neighbors,
             len(df_master),
         )
-        return None, dash.no_update
+        return None, dash.no_update, dash.no_update
 
     cols_meta = meta_data["cols_key_plot"]["meta"]
     cols_numeric_simple = meta_data["cols_key_plot"]["numeric_simple"]
@@ -958,10 +1095,14 @@ def process_working_data(
         date_range=date_filter_range,
     )
 
-    dict_working_data = SessionManager.package_plotting_data(
-        plot_components_pca, plot_components_pmap, meta_data
+    store.put_working(
+        sid,
+        plot_components_pca[0],
+        plot_components_pca[1],
+        plot_components_pca[2],
+        plot_components_pmap,
+        col_date,
     )
-    session["working_data"] = dict_working_data
     dct_plotting_data = {
         "feature_selection_dropdown_value": feature_selection,
         "loc_id_dropdown_value": loc_id_selection,
@@ -971,8 +1112,9 @@ def process_working_data(
         "plot_group_dropdown_2_value": plot_group_2,
         "pmap_neighbors": n_neighbors,
     }
-    session["plotting_data"].update(dct_plotting_data)
-    return dump_store(dict_working_data), dump_store(session)
+    session_doc["plotting_data"].update(dct_plotting_data)
+    store.put_session(sid, session_doc)
+    return StateStore.new_token(sid), StateStore.new_token(sid), dash.no_update
 
 
 # populate the PCA X/Y component dropdowns from however many PCs were computed
@@ -988,7 +1130,7 @@ def process_working_data(
 )
 @log_and_prevent_update("app.callbacks.plotting", fallback=([], "PC1", [], "PC2"))
 def update_pca_component_dropdowns(
-    working_data: Optional[str],
+    working_data: Optional[dict],
     current_x: Optional[str],
     current_y: Optional[str],
 ) -> tuple:
@@ -997,10 +1139,10 @@ def update_pca_component_dropdowns(
     actually computed. Keeps the user's current selection if it's still
     valid (e.g. re-running with the same analytes), otherwise falls back to
     PC1/PC2."""
-    if working_data is None:
+    sid = _sid_of(working_data)
+    if sid is None:
         raise PreventUpdate
-    working_data = load_store(working_data)
-    ldg_df = pd.read_json(io.StringIO(working_data["ldg_df"]))
+    ldg_df = _store().get_df(sid, "dr:ldg")
     components = sorted(
         (c for c in ldg_df.columns if c != "metals"), key=lambda c: int(c[2:])
     )
@@ -1021,14 +1163,13 @@ def update_pca_component_dropdowns(
 )
 @log_and_prevent_update("app.callbacks.map", fallback=[])
 def update_loc_id_dropdown(
-    n_clicks: Optional[int], selectedData: Optional[dict], meta_data: Optional[str]
+    n_clicks: Optional[int], selectedData: Optional[dict], meta_data: Optional[Any]
 ) -> List[str]:
     """Sync the location-ID dropdown to the map's current lasso/box selection."""
     if selectedData is None:
         if meta_data is None:
             return []
-        meta_data = load_store(meta_data)
-        return meta_data["loc_id_all"]
+        return _resolve_meta(meta_data)["loc_id_all"]
     selected_loc_ids = []
     for point in selectedData.get("points", []):
         customdata = point.get("customdata")
@@ -1073,7 +1214,7 @@ def _render_custom_group_preview(draft: Dict[str, List[str]]) -> List[html.P]:
 )
 @log_and_prevent_update("app.callbacks.custom_group", fallback=(dash.no_update,) * 5)
 def open_blank_custom_group_modal(
-    n_clicks: Optional[int], session: Optional[str], existing_draft: Optional[dict]
+    n_clicks: Optional[int], session: Optional[dict], existing_draft: Optional[dict]
 ) -> tuple:
     """Open the custom-group panel with an empty pending selection.
 
@@ -1082,12 +1223,14 @@ def open_blank_custom_group_modal(
     resets on Cancel/Finish (see cancel_custom_group_modal/
     finalize_custom_group).
     """
-    if session is None:
+    sid = _sid_of(session)
+    if sid is None:
         raise PreventUpdate
-    session = load_store(session)
+    store = _store()
+    session = store.get_session(sid)
     meta_data = session["meta_data"]
     cols_key_meta = meta_data["cols_key_meta"]
-    df_master = json_to_pandas(session, "df_master", cols_key_meta["date"])
+    df_master = store.get_df_master(sid)
     # Restrict to the last-Applied date Filter, same as process_dimension_reduction/
     # process_clustering, so a manual assignment can never target an entity the
     # Filter excluded (see design decision on export-marker precedence).
@@ -1121,7 +1264,7 @@ def populate_custom_group_from_selection(
     map_selected: Optional[dict],
     pca_selected: Optional[dict],
     pmap_selected: Optional[dict],
-    session: Optional[str],
+    session: Optional[dict],
     existing_draft: Optional[dict],
 ) -> tuple:
     """Open the custom-group panel pre-populated with the union of the map's
@@ -1139,15 +1282,17 @@ def populate_custom_group_from_selection(
     they're expanded to every entity_id at that location - i.e. every sample
     date at each selected site, not just the specific point clicked.
     """
-    if session is None:
+    sid = _sid_of(session)
+    if sid is None:
         raise PreventUpdate
-    session = load_store(session)
+    store = _store()
+    session = store.get_session(sid)
     meta_data = session["meta_data"]
     cols_key_meta = meta_data["cols_key_meta"]
     loc_id_col = cols_key_meta["loc_id"]
     entity_id_col = cols_key_meta["entity_id"]
     date_col = cols_key_meta["date"]
-    df_master = json_to_pandas(session, "df_master", date_col)
+    df_master = store.get_df_master(sid)
     # Restrict to the last-Applied date Filter (see open_blank_custom_group_modal) -
     # a lasso selection may visually include Filter-excluded points (the map/plots
     # aren't Filter-aware), but they silently drop out of df_master here and so
@@ -1239,8 +1384,8 @@ def finalize_custom_group(
     n_clicks: Optional[int],
     new_col_name: Optional[str],
     draft: Optional[dict],
-    session: Optional[str],
-) -> Tuple[str, str, bool, dict, Any]:
+    session: Optional[dict],
+) -> Tuple[dict, dict, bool, dict, Any]:
     """Create the new group column from the draft's categories and populate
     every downstream dropdown/color dict with it."""
     if not new_col_name or not new_col_name.strip():
@@ -1264,8 +1409,18 @@ def finalize_custom_group(
             ),
         )
 
-    session = load_store(session)
-    session = SessionManager.add_custom_group(session, new_col_name.strip(), draft)
+    sid = _sid_of(session)
+    if sid is None:
+        raise PreventUpdate
+    store = _store()
+    session_doc = store.get_session(sid)
+    df_master = store.get_df_master(sid)
+    session_doc, df_master = SessionManager.add_custom_group_frame(
+        session_doc, df_master, new_col_name.strip(), draft
+    )
+    store.put_df_master(sid, df_master, session_doc["meta_data"]["cols_key_meta"]["date"])
+    store.put_session(sid, session_doc)
+    session_token, meta_token = _tokens(sid)
     alert = dbc.Alert(
         f"✅ Custom group '{new_col_name}' created. Click 'Apply' to include it in "
         "PCA/PaCMAP plots.",
@@ -1273,7 +1428,7 @@ def finalize_custom_group(
         dismissable=True,
         duration=10000,
     )
-    return dump_store(session), dump_store(session["meta_data"]), False, {}, alert
+    return session_token, meta_token, False, {}, alert
 
 
 # CUSTOM GROUP: auto-generate categories via KMeans clustering, straight into the draft
@@ -1299,7 +1454,7 @@ def run_clustering_into_draft(
     n_clicks: Optional[int],
     feature_space: Optional[str],
     n_clusters: Optional[int],
-    session: Optional[str],
+    session: Optional[dict],
 ) -> tuple:
     """Run KMeans on the analytes/locations currently applied to the
     PCA/PaCMAP plots and write the resulting clusters straight into the
@@ -1309,16 +1464,18 @@ def run_clustering_into_draft(
     The user still reviews/renames the categories (and can rename the group
     column itself) before hitting Finalize, same as the manual flow.
     """
-    if session is None:
+    sid = _sid_of(session)
+    if sid is None:
         raise PreventUpdate
 
-    session = load_store(session)
+    store = _store()
+    session = store.get_session(sid)
     meta_data = session["meta_data"]
     cols_key_meta = meta_data["cols_key_meta"]
     cols_key_plot = meta_data["cols_key_plot"]
     entity_id_col = cols_key_meta["entity_id"]
     date_col = cols_key_meta["date"]
-    df_master = json_to_pandas(session, "df_master", date_col)
+    df_master = store.get_df_master(sid)
 
     # Same analytes/locations/date-Filter last applied to the PCA/PaCMAP
     # plots (not necessarily whatever the dropdowns/picker are currently
@@ -1386,16 +1543,17 @@ def cancel_custom_group_modal(n_clicks: Optional[int]) -> Tuple[bool, dict]:
 )
 @log_and_prevent_update("app.callbacks.export")
 def download_color_mapping_csv(
-    n_clicks: Optional[int], session: Optional[str], custom_color_overrides: Optional[str]
+    n_clicks: Optional[int], session: Optional[dict], custom_color_overrides: Optional[str]
 ) -> Any:
     """Export every row's effective (override-merged) color per plotting group."""
-    if session is None:
+    sid = _sid_of(session)
+    if sid is None:
         return dash.no_update
-    session = load_store(session)
-    meta_data = session["meta_data"]
+    store = _store()
+    meta_data = store.get_session(sid)["meta_data"]
     overrides = load_store(custom_color_overrides) or {}
     effective_colors = merge_color_overrides(meta_data["dict_generic_colors"], overrides)
-    df_master = json_to_pandas(session, "df_master", meta_data["cols_key_meta"]["date"])
+    df_master = store.get_df_master(sid)
     df_export = build_color_mapping_export_df(
         df_master,
         meta_data["cols_key_meta"]["plotting_groups"],
@@ -1414,18 +1572,20 @@ def download_color_mapping_csv(
     prevent_initial_call=True,
 )
 @log_and_prevent_update("app.callbacks.export")
-def download_custom_groups_csv(n_clicks: Optional[int], session: Optional[str]) -> Any:
+def download_custom_groups_csv(n_clicks: Optional[int], session: Optional[dict]) -> Any:
     """Export the ENTITY_ID -> LOCATION_ID -> DATE -> custom-group-columns lookup."""
-    if session is None:
+    sid = _sid_of(session)
+    if sid is None:
         return dash.no_update
-    session = load_store(session)
+    store = _store()
+    session = store.get_session(sid)
     meta_data = session["meta_data"]
     custom_group_columns = meta_data.get("custom_group_columns", [])
     if not custom_group_columns:
         logger.warning("Download custom groups CSV requested but no custom groups exist yet.")
         return dash.no_update
     cols_key_meta = meta_data["cols_key_meta"]
-    df_master = json_to_pandas(session, "df_master", cols_key_meta["date"])
+    df_master = store.get_df_master(sid)
     date_filter_range = session["plotting_data"].get("date_filter_range_dropdown_value")
     df_export = build_custom_group_export_df(
         df_master,
@@ -1444,6 +1604,7 @@ def download_custom_groups_csv(n_clicks: Optional[int], session: Optional[str]) 
     [
         Output(component_id="pca-plot", component_property="figure"),
         Output(component_id="pmap-plot", component_property="figure"),
+        Output("global-alert-container", "children", allow_duplicate=True),
     ],
     [
         Input("working-data", "data"),
@@ -1461,9 +1622,11 @@ def download_custom_groups_csv(n_clicks: Optional[int], session: Optional[str]) 
     ],
     prevent_initial_call=True,
 )
-@log_and_prevent_update("app.callbacks.plotting", fallback=DataPlotter.empty_figs())
+@log_and_prevent_update(
+    "app.callbacks.plotting", fallback=(*DataPlotter.empty_figs(), dash.no_update)
+)
 def plot_data(
-    working_data: Optional[str],
+    working_data: Optional[dict],
     selectedData: Optional[dict],
     plot_group_1: Optional[str],
     plot_group_2: Optional[str],
@@ -1471,23 +1634,29 @@ def plot_data(
     custom_color_overrides: Optional[str],
     pca_x_component: Optional[str],
     pca_y_component: Optional[str],
-    meta_data: Optional[str],
+    meta_data: Optional[Any],
     n_neighbors: Optional[int],
-) -> Tuple[Any, Any]:
+) -> Tuple[Any, Any, Any]:
     """Rebuild the PCA and PaCMAP biplots from the current working data/selection."""
-    if working_data is None:
-        return DataPlotter.empty_figs()
+    sid = _sid_of(working_data)
+    if sid is None or meta_data is None:
+        return (*DataPlotter.empty_figs(), dash.no_update)
+
+    try:
+        frames = _store().get_working(sid)
+        meta_data = _resolve_meta(meta_data)
+    except StateMissing:
+        logger.warning("Plot requested for expired session %s", sid)
+        return (*DataPlotter.empty_figs(), _expired_alert())
 
     overrides = load_store(custom_color_overrides) or {}
-    if overrides and meta_data is not None:
-        meta_data_loaded = load_store(meta_data)
-        meta_data_loaded["dict_generic_colors"] = merge_color_overrides(
-            meta_data_loaded["dict_generic_colors"], overrides
+    if overrides:
+        meta_data["dict_generic_colors"] = merge_color_overrides(
+            meta_data["dict_generic_colors"], overrides
         )
-        meta_data = dump_store(meta_data_loaded)
 
     data_plotter = DataPlotter(
-        working_data,
+        frames,
         meta_data,
         selectedData,
         [plot_group_1, plot_group_2],
@@ -1497,7 +1666,7 @@ def plot_data(
         x_col=pca_x_component or "PC1", y_col=pca_y_component or "PC2"
     )
     fig_pmap = data_plotter.plot_pmap(n_neighbors=n_neighbors)
-    return fig_pca, fig_pmap
+    return fig_pca, fig_pmap, dash.no_update
 
 
 # TURN OFF FOR DEPLOYMENT WITH GUNICORN

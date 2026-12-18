@@ -1,0 +1,279 @@
+"""Server-side (Redis) state for the Dash app.
+
+Replaces round-tripping the whole dataset through ``dcc.Store`` JSON blobs.
+Browser stores hold only small tokens (``{"sid", "ver"}``); the data lives in
+Redis under ``wq:{sid}:<name>`` with a sliding TTL.
+
+Keys per ``sid``:
+    raw       uploaded CSV text, staged between the two upload steps (short TTL)
+    df        df_master, parquet
+    meta      session doc (meta_data, plotting_data, custom_color_overrides, ...), JSON
+    dr:pca    PCA scores frame, parquet
+    dr:pmap   PaCMAP frame, parquet
+    dr:ldg    PCA loadings frame, parquet
+    dr:info   explained-variance list, JSON
+
+Saved sessions are Redis-side ``COPY``s of ``df`` + ``meta`` to
+``session:{user_id}:{name}:df|meta`` (working data is deliberately excluded and
+recomputed on Apply). A downloadable bundle is a zip of ``df.parquet`` +
+``meta.json``.
+
+Uses its own *binary* client - ``session_manager``'s pool is
+``decode_responses=True``, which corrupts parquet bytes.
+"""
+
+import io
+import json
+import os
+import re
+import uuid
+import zipfile
+from typing import Any, Dict, List, Optional
+
+import pandas as pd
+import redis
+
+from .logging_config import get_logger
+
+logger = get_logger(__name__)
+
+REDIS_HOST = os.getenv("REDIS_HOST", "redis")
+REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
+STATE_DB = int(os.getenv("WQ_STATE_DB", 1))  # working state (wq:*)
+PERSIST_DB = int(os.getenv("WQ_PERSIST_DB", 0))  # saved snapshots (session:*)
+
+STATE_TTL_SECONDS = int(os.getenv("WQ_STATE_TTL", 24 * 3600))
+RAW_TTL_SECONDS = 15 * 60
+SNAPSHOT_TTL_SECONDS = 7 * 24 * 3600
+
+_DR_NAMES = ("dr:pca", "dr:pmap", "dr:ldg", "dr:info")
+_SNAPSHOT_PARTS = ("df", "meta")
+BUNDLE_DF_NAME = "df.parquet"
+BUNDLE_META_NAME = "meta.json"
+
+
+class StateMissing(KeyError):
+    """A server-side state key is absent (expired, evicted or never written)."""
+
+
+def _to_parquet_bytes(df: pd.DataFrame) -> bytes:
+    """Serialize `df` to parquet bytes, coercing column names to str and, if
+    pyarrow rejects mixed-type object columns, those columns to str."""
+    if not all(isinstance(c, str) for c in df.columns):
+        df = df.copy()
+        df.columns = [str(c) for c in df.columns]
+    buf = io.BytesIO()
+    try:
+        df.to_parquet(buf, engine="pyarrow")
+    except (TypeError, ValueError):  # pyarrow ArrowTypeError/ArrowInvalid subclass these
+        df = df.copy()
+        for col in df.columns[df.dtypes == object]:
+            df[col] = df[col].astype(str)
+        buf = io.BytesIO()
+        df.to_parquet(buf, engine="pyarrow")
+    return buf.getvalue()
+
+
+def _from_parquet_bytes(data: bytes, columns: Optional[List[str]] = None) -> pd.DataFrame:
+    return pd.read_parquet(io.BytesIO(data), engine="pyarrow", columns=columns)
+
+
+class StateStore:
+    """Thin typed wrapper around a binary Redis client. See module docstring."""
+
+    def __init__(
+        self,
+        client: Optional[Any] = None,
+        persist_client: Optional[Any] = None,
+        ttl: int = STATE_TTL_SECONDS,
+    ) -> None:
+        self.r = client or redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=STATE_DB)
+        self.r_persist = persist_client or (
+            self.r
+            if client is not None and STATE_DB == PERSIST_DB
+            else redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=PERSIST_DB)
+        )
+        self.ttl = ttl
+
+    # ---- keys / tokens ---------------------------------------------------
+    @staticmethod
+    def key(sid: str, name: str) -> str:
+        return f"wq:{sid}:{name}"
+
+    @staticmethod
+    def new_token(sid: str) -> Dict[str, str]:
+        """Fresh `{sid, ver}` token. A new `ver` on every write is what makes
+        the store change and re-fire every callback that Inputs on it."""
+        return {"sid": sid, "ver": uuid.uuid4().hex[:12]}
+
+    @staticmethod
+    def new_sid() -> str:
+        return uuid.uuid4().hex
+
+    # ---- bytes -----------------------------------------------------------
+    def put_bytes(self, sid: str, name: str, data: bytes, ttl: Optional[int] = None) -> None:
+        self.r.set(self.key(sid, name), data, ex=ttl or self.ttl)
+
+    def get_bytes(self, sid: str, name: str) -> bytes:
+        """Fetch a value and slide its TTL. Raises StateMissing if absent."""
+        k = self.key(sid, name)
+        data = self.r.get(k)
+        if data is None:
+            raise StateMissing(f"'{name}' is missing for this session (expired or evicted)")
+        self.r.expire(k, self.ttl)
+        return data
+
+    def exists(self, sid: str, name: str) -> bool:
+        return bool(self.r.exists(self.key(sid, name)))
+
+    def delete(self, sid: str, *names: str) -> None:
+        if names:
+            self.r.delete(*(self.key(sid, n) for n in names))
+
+    # ---- json ------------------------------------------------------------
+    def put_json(self, sid: str, name: str, obj: Any, ttl: Optional[int] = None) -> None:
+        self.put_bytes(sid, name, json.dumps(obj).encode("utf-8"), ttl)
+
+    def get_json(self, sid: str, name: str) -> Any:
+        return json.loads(self.get_bytes(sid, name))
+
+    # ---- dataframes ------------------------------------------------------
+    def put_df(
+        self, sid: str, name: str, df: pd.DataFrame, col_datetime: Optional[str] = None
+    ) -> None:
+        """Store `df` as parquet. `col_datetime` is truncated to the day, which
+        matches the "%Y-%m-%d" round trip `pandas_to_json` used to apply."""
+        if col_datetime:
+            df = df.copy()
+            df[col_datetime] = pd.to_datetime(df[col_datetime]).dt.normalize()
+        self.put_bytes(sid, name, _to_parquet_bytes(df))
+
+    def get_df(self, sid: str, name: str, columns: Optional[List[str]] = None) -> pd.DataFrame:
+        """Load a stored frame; `columns` prunes the parquet read."""
+        return _from_parquet_bytes(self.get_bytes(sid, name), columns)
+
+    # ---- session doc / master df ----------------------------------------
+    def put_session(self, sid: str, doc: Dict[str, Any]) -> None:
+        self.put_json(sid, "meta", doc)
+
+    def get_session(self, sid: str) -> Dict[str, Any]:
+        """Session doc. Also slides the TTL of every key for `sid`, so df/dr
+        can't expire while meta (read far more often) stays alive."""
+        doc = self.get_json(sid, "meta")
+        self.touch(sid)
+        return doc
+
+    def touch(self, sid: str) -> None:
+        pipe = self.r.pipeline()
+        for name in ("df", *_DR_NAMES):
+            pipe.expire(self.key(sid, name), self.ttl)
+        pipe.execute()
+
+    def get_df_master(self, sid: str, columns: Optional[List[str]] = None) -> pd.DataFrame:
+        return self.get_df(sid, "df", columns)
+
+    def put_df_master(self, sid: str, df: pd.DataFrame, col_datetime: Optional[str]) -> None:
+        self.put_df(sid, "df", df, col_datetime)
+
+    # ---- working (dimension-reduction) data -----------------------------
+    def put_working(
+        self,
+        sid: str,
+        df_plot_pca: pd.DataFrame,
+        ldg_df: pd.DataFrame,
+        expl_var: List[float],
+        df_plot_pmap: pd.DataFrame,
+        col_datetime: Optional[str],
+    ) -> None:
+        self.put_df(sid, "dr:pca", df_plot_pca, col_datetime)
+        self.put_df(sid, "dr:pmap", df_plot_pmap, col_datetime)
+        self.put_df(sid, "dr:ldg", ldg_df)
+        self.put_json(sid, "dr:info", {"expl_var": list(map(float, expl_var))})
+
+    def get_working(self, sid: str) -> Dict[str, Any]:
+        """`{df_plot_pca, ldg_df, expl_var, df_plot_pmap}`, the frame-valued
+        shape `DataPlotter` accepts in place of the legacy JSON payload."""
+        return {
+            "df_plot_pca": self.get_df(sid, "dr:pca"),
+            "ldg_df": self.get_df(sid, "dr:ldg"),
+            "expl_var": self.get_json(sid, "dr:info")["expl_var"],
+            "df_plot_pmap": self.get_df(sid, "dr:pmap"),
+        }
+
+    def clear_working(self, sid: str) -> None:
+        self.delete(sid, *_DR_NAMES)
+
+    # ---- Redis-side saved sessions (COPY) --------------------------------
+    @staticmethod
+    def _snap_key(user_id: str, name: str, part: str) -> str:
+        return f"session:{user_id}:{name}:{part}"
+
+    def save_snapshot(self, sid: str, user_id: str, name: str) -> None:
+        """COPY this sid's df + meta to persistent keys (1-week TTL)."""
+        for part in _SNAPSHOT_PARTS:
+            if not self.r.exists(self.key(sid, part)):
+                raise StateMissing(f"'{part}' is missing for this session - nothing to save")
+        for part in _SNAPSHOT_PARTS:
+            src, dst = self.key(sid, part), self._snap_key(user_id, name, part)
+            self.r.copy(src, dst, destination_db=PERSIST_DB, replace=True)
+            self.r_persist.expire(dst, SNAPSHOT_TTL_SECONDS)
+
+    def list_snapshots(self, user_id: str) -> List[str]:
+        prefix, suffix = f"session:{user_id}:", ":meta"
+        escaped = re.sub(r"([\[\]*?\\])", r"\\\1", user_id)
+        pattern = f"session:{escaped}:*:meta"
+        names = []
+        for k in self.r_persist.scan_iter(match=pattern):
+            k = k.decode("utf-8") if isinstance(k, bytes) else k
+            names.append(k[len(prefix) : -len(suffix)])
+        return sorted(names)
+
+    def load_snapshot(self, sid: str, user_id: str, name: str) -> bool:
+        """COPY a saved session into `sid`'s working keys. False if not found.
+        Working data is cleared - the user re-Applies to recompute it."""
+        for part in _SNAPSHOT_PARTS:
+            if not self.r_persist.exists(self._snap_key(user_id, name, part)):
+                return False
+        for part in _SNAPSHOT_PARTS:
+            src, dst = self._snap_key(user_id, name, part), self.key(sid, part)
+            self.r_persist.copy(src, dst, destination_db=STATE_DB, replace=True)
+            self.r.expire(dst, self.ttl)
+        self.clear_working(sid)
+        return True
+
+    # ---- downloadable bundle (zip) ---------------------------------------
+    def export_bundle(self, sid: str) -> bytes:
+        """Zip of df.parquet + meta.json. Working data is excluded."""
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:  # parquet is already compressed
+            zf.writestr(BUNDLE_DF_NAME, self.get_bytes(sid, "df"))
+            zf.writestr(BUNDLE_META_NAME, self.get_bytes(sid, "meta"))
+        return buf.getvalue()
+
+    def import_bundle(self, sid: str, data: bytes) -> None:
+        """Unpack an export_bundle zip into `sid`'s working keys. Validates
+        both members parse before writing anything."""
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            names = set(zf.namelist())
+            if not {BUNDLE_DF_NAME, BUNDLE_META_NAME} <= names:
+                raise ValueError(f"Bundle must contain {BUNDLE_DF_NAME} and {BUNDLE_META_NAME}")
+            df_bytes = zf.read(BUNDLE_DF_NAME)
+            meta_bytes = zf.read(BUNDLE_META_NAME)
+        _from_parquet_bytes(df_bytes)
+        doc = json.loads(meta_bytes)
+        if "meta_data" not in doc or "plotting_data" not in doc:
+            raise ValueError(f"{BUNDLE_META_NAME} is not a valid session document")
+        self.put_bytes(sid, "df", df_bytes)
+        self.put_bytes(sid, "meta", meta_bytes)
+        self.clear_working(sid)
+
+
+_store: Optional[StateStore] = None
+
+
+def get_state_store() -> StateStore:
+    """Process-wide lazily-created StateStore (redis-py clients connect lazily)."""
+    global _store
+    if _store is None:
+        _store = StateStore()
+    return _store
