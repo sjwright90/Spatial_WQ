@@ -22,12 +22,14 @@ Uses its own *binary* client - ``session_manager``'s pool is
 ``decode_responses=True``, which corrupts parquet bytes.
 """
 
+import hashlib
 import io
 import json
 import os
 import re
 import uuid
 import zipfile
+from importlib.metadata import version
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -48,6 +50,9 @@ SNAPSHOT_TTL_SECONDS = 7 * 24 * 3600
 
 _DR_NAMES = ("dr:pca", "dr:pmap", "dr:ldg", "dr:info")
 _SNAPSHOT_PARTS = ("df", "meta")
+# Bump when the PCA/PaCMAP pipeline changes, so older cached results stop matching
+REDUCTION_CACHE_VERSION = 1
+_REDUCTION_LIBS = ("numpy", "pandas", "scikit-learn", "pacmap", "numba")
 BUNDLE_DF_NAME = "df.parquet"
 BUNDLE_META_NAME = "meta.json"
 
@@ -76,6 +81,19 @@ def _to_parquet_bytes(df: pd.DataFrame) -> bytes:
 
 def _from_parquet_bytes(data: bytes, columns: Optional[List[str]] = None) -> pd.DataFrame:
     return pd.read_parquet(io.BytesIO(data), engine="pyarrow", columns=columns)
+
+
+def reduction_cache_key(df_bytes: bytes, params: Dict[str, Any]) -> str:
+    """Content hash of everything a PCA/PaCMAP result depends on: the stored
+    dataset, the Apply `params`, library versions and the cache version."""
+    meta = {
+        "cache_version": REDUCTION_CACHE_VERSION,
+        "libs": {lib: version(lib) for lib in _REDUCTION_LIBS},
+        "params": params,
+    }
+    digest = hashlib.sha256(df_bytes)
+    digest.update(json.dumps(meta, sort_keys=True, default=str).encode("utf-8"))
+    return digest.hexdigest()
 
 
 class StateStore:
@@ -202,6 +220,28 @@ class StateStore:
 
     def clear_working(self, sid: str) -> None:
         self.delete(sid, *_DR_NAMES)
+
+    # ---- dimension-reduction cache (content-addressed, shared by all sids)
+    @staticmethod
+    def _cache_key(digest: str, name: str) -> str:
+        return f"wq:cache:{digest}:{name}"
+
+    def save_reduction(self, sid: str, digest: str) -> None:
+        """Copy `sid`'s working data into the cache entry `digest`."""
+        for name in _DR_NAMES:
+            self.r.set(self._cache_key(digest, name), self.get_bytes(sid, name), ex=self.ttl)
+
+    def restore_reduction(self, sid: str, digest: str) -> bool:
+        """Copy cache entry `digest` into `sid`'s working data. False, writing
+        nothing, unless every part is still there."""
+        keys = [self._cache_key(digest, name) for name in _DR_NAMES]
+        values = [self.r.get(k) for k in keys]
+        if any(v is None for v in values):
+            return False
+        for name, key, value in zip(_DR_NAMES, keys, values):
+            self.put_bytes(sid, name, value)
+            self.r.expire(key, self.ttl)
+        return True
 
     # ---- Redis-side saved sessions (COPY) --------------------------------
     @staticmethod
